@@ -169,7 +169,7 @@ test('deriveZaiBaseUrl strips /models from custom endpoint and falls back on mal
   assert.equal(deriveZaiBaseUrl('not-a-url/models', ZAI_DEFAULT_BASE_URL), ZAI_DEFAULT_BASE_URL)
 })
 
-test('buildZaiReasoningEfforts never emits null for non-off levels and supports binary reasoning', () => {
+test('buildZaiReasoningEfforts never emits null for non-off levels and falls back to low/high/max', () => {
   assert.deepEqual(
     buildZaiReasoningEfforts({
       id: 'glm-5.3-flash',
@@ -188,7 +188,7 @@ test('buildZaiReasoningEfforts never emits null for non-off levels and supports 
   )
   assert.deepEqual(
     buildZaiReasoningEfforts({ id: 'glm-4.6v', reasoning: true }),
-    { off: null, high: 'high' },
+    { off: null, low: 'low', high: 'high', max: 'max' },
   )
   assert.deepEqual(
     buildZaiReasoningEfforts({
@@ -198,13 +198,17 @@ test('buildZaiReasoningEfforts never emits null for non-off levels and supports 
     }),
     { off: 'none', high: 'high', max: 'max' },
   )
-  assert.equal(
+  assert.deepEqual(
     buildZaiReasoningEfforts({
       id: 'empty',
       reasoning: true,
       thinkingLevelMap: { off: null, low: null },
     }),
-    undefined,
+    { off: null, low: 'low', high: 'high', max: 'max' },
+  )
+  assert.deepEqual(
+    buildZaiReasoningEfforts(undefined),
+    { off: null, low: 'low', high: 'high', max: 'max' },
   )
 })
 
@@ -299,6 +303,7 @@ test('zaiCodingCnAdapter preserves 100% official models with pi-ai enrichment + 
             { id: 'glm-5.3-flashx' },
             { id: 'glm-5.3-flash' },
             { id: 'glm-4.6v' },
+            { id: 'glm-4.6' },
             { id: 'glm-5.2' },
           ],
         }),
@@ -308,7 +313,7 @@ test('zaiCodingCnAdapter preserves 100% official models with pi-ai enrichment + 
 
   assert.equal(res.ok, true)
   assert.deepEqual(requestedFiles, [['zai-coding-cn.json', 'zai.json']])
-  assert.equal(res.totalModels, 5)
+  assert.equal(res.totalModels, 6)
   assert.deepEqual(res.activeSlots, ['chat'])
   assert.equal(res.providers.length, 1)
 
@@ -319,9 +324,21 @@ test('zaiCodingCnAdapter preserves 100% official models with pi-ai enrichment + 
   assert.deepEqual(provider.compat, ZAI_ROUTE_COMPAT)
   assert.equal(provider.headers, undefined)
 
-  // Unknown official models survive 100% cleanly without pi-ai entries
-  assert.deepEqual(provider.models.find((m) => m.id === 'glm-5.4'), { id: 'glm-5.4' })
-  assert.deepEqual(provider.models.find((m) => m.id === 'glm-5.3-flashx'), { id: 'glm-5.3-flashx' })
+  // Unknown official models always get default low/high/max think levels; glm-5.2+ also enables supportsReasoningEffort
+  assert.deepEqual(provider.models.find((m) => m.id === 'glm-5.4'), {
+    id: 'glm-5.4',
+    reasoningEfforts: { off: null, low: 'low', high: 'high', max: 'max' },
+    compat: { supportsReasoningEffort: true },
+  })
+  assert.deepEqual(provider.models.find((m) => m.id === 'glm-5.3-flashx'), {
+    id: 'glm-5.3-flashx',
+    reasoningEfforts: { off: null, low: 'low', high: 'high', max: 'max' },
+    compat: { supportsReasoningEffort: true },
+  })
+  assert.deepEqual(provider.models.find((m) => m.id === 'glm-4.6'), {
+    id: 'glm-4.6',
+    reasoningEfforts: { off: null, low: 'low', high: 'high', max: 'max' },
+  })
 
   // Enriched known model
   assert.deepEqual(provider.models.find((m) => m.id === 'glm-5.3-flash'), {
@@ -334,14 +351,14 @@ test('zaiCodingCnAdapter preserves 100% official models with pi-ai enrichment + 
     compat: { supportsReasoningEffort: true },
   })
 
-  // Binary reasoning fallback + SRE=false override kept (and route-identical compat stripped)
+  // Fallback low/high/max + SRE=false override kept (and route-identical compat stripped)
   assert.deepEqual(provider.models.find((m) => m.id === 'glm-4.6v'), {
     id: 'glm-4.6v',
     name: 'GLM-4.6V',
     contextWindow: 128000,
     maxTokens: 32768,
     input: ['text', 'image'],
-    reasoningEfforts: { off: null, high: 'high' },
+    reasoningEfforts: { off: null, low: 'low', high: 'high', max: 'max' },
     compat: { supportsReasoningEffort: false },
   })
 

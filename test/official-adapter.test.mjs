@@ -81,7 +81,7 @@ test('opencodeGoAdapter splits official models into per-protocol Custom Provider
     },
     recommended_api: 'responses',
   })
-  // Model with reasoning.supported=true but only 'none' effort must not emit invalid reasoningEfforts
+  // Model with reasoning.supported=true but only 'none' effort must fall back to default low/high/max levels
   extended.data.push({
     id: 'off-only-reasoning-model',
     name: 'Off Only',
@@ -125,7 +125,12 @@ test('opencodeGoAdapter splits official models into per-protocol Custom Provider
   const ds = chat.models.find((m) => m.id === 'deepseek-v4.1-flash')
   assert.deepEqual(ds.compat, { thinkingFormat: 'deepseek' })
   const offOnly = chat.models.find((m) => m.id === 'off-only-reasoning-model')
-  assert.equal(offOnly.reasoningEfforts, undefined)
+  assert.deepEqual(offOnly.reasoningEfforts, { off: null, low: 'low', high: 'high', max: 'max' })
+  for (const spec of res.providers) {
+    for (const model of spec.models) {
+      assert.ok(model.reasoningEfforts, `${spec.routeId}/${model.id} has reasoningEfforts`)
+    }
+  }
 
   const msg = res.providers.find((p) => p.slot === 'msg')
   assert.equal(msg.api, 'anthropic-messages')

@@ -116,6 +116,13 @@ export const OPENCODE_STATIC_SESSION_HEADERS: Readonly<Record<string, string>> =
   'x-opencode-session': 'dsh-opencode-go',
 }
 
+export const DEFAULT_GO_FALLBACK_REASONING_EFFORTS: Readonly<Record<string, string | null>> = {
+  off: null,
+  low: 'low',
+  high: 'high',
+  max: 'max',
+}
+
 /**
  * Normalize an official `base_url` for the target wire protocol.
  * `anthropic-messages` appends `/v1/messages` internally, so a trailing `/v1`
@@ -181,6 +188,9 @@ export function mapGoRecordToCustomProfile(
     if (hasNonOffLevel) {
       profile.reasoningEfforts = efforts
     }
+  }
+  if (profile.reasoningEfforts === undefined) {
+    profile.reasoningEfforts = { ...DEFAULT_GO_FALLBACK_REASONING_EFFORTS }
   }
   const compat = filterOfferedCompat(api, compatHint)
   if (compat !== undefined) {
