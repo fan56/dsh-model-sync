@@ -348,10 +348,10 @@ await checkAsync('V17: apply refuses when the plan has drifted (settings changed
 })
 
 // ---------------------------------------------------------------------------
-// V19: apply writes the three routes, ledger + fingerprint, then go sync is writable
+// V19: apply writes the managed route (+ strip), ledger + fingerprint, then go sync is writable
 // ---------------------------------------------------------------------------
 
-await checkAsync('V19: apply writes three routes + ledger + fingerprint; next go round may write', async () => {
+await checkAsync('V19: apply writes the single managed route + ledger + fingerprint; next go round may write', async () => {
   const withNew = [...OFFICIAL, {
     ...OFFICIAL[0],
     id: 'brand-new',
@@ -362,19 +362,22 @@ await checkAsync('V19: apply writes three routes + ledger + fingerprint; next go
   const applied = await h.invoke(`migrate apply --plan ${plan.planHash} --confirm ${plan.confirmCode} --ack-managed`)
   assert.equal(applied.kind, 'success', applied.text)
   assert.match(applied.text, /fingerprint persisted/)
-  assert.deepEqual(h.settings.mutations.length >= 3, true, 'settings written')
+  assert.ok(h.settings.mutations.length >= 1, 'settings written')
 
-  assert.deepEqual(idsOf(h.settings, 'opencode-go'), ['custom-test-model', 'deepseek-v4.1-flash'].sort())
-  assert.deepEqual(idsOf(h.settings, 'opencode-go-msg'), ['qwen4-max'])
-  assert.deepEqual(idsOf(h.settings, 'opencode-go-resp'), ['grok-4.7'])
-  assert.equal(h.settings.state.get('opencode-go-msg').api, 'anthropic-messages')
-  assert.equal(h.settings.state.get('opencode-go-resp').api, 'openai-responses')
+  // 0.12.0: every official entry lands on opencode-go; the legacy `api`
+  // field of the pre-migration stub is stripped (catalog-reuse).
+  assert.deepEqual(idsOf(h.settings, 'opencode-go'), ['custom-test-model', 'deepseek-v4.1-flash', 'grok-4.7', 'qwen4-max'].sort())
+  assert.equal(h.settings.state.get('opencode-go').api, undefined, 'legacy api field stripped by apply')
+  assert.equal(h.settings.state.get('opencode-go').baseURL, undefined, 'legacy baseURL field stripped by apply')
+  assert.equal(h.settings.state.get('opencode-go').apiKeyEnv, 'OPENCODE_GO_API_KEY')
+  assert.equal(h.settings.state.has('opencode-go-msg'), false)
+  assert.equal(h.settings.state.has('opencode-go-resp'), false)
 
   const record = h.migrationStore.record
   assert.match(record.appliedFingerprint, /^[0-9a-f]{64}$/)
   assert.equal(record.planHash, plan.planHash)
   assert.equal(record.applying, false)
-  assert.ok(h.ownership.data.size >= 3, 'ledger entries persisted')
+  assert.ok(h.ownership.data.size >= 1, 'ledger entry persisted')
 
   // Apply released the gate: a go round now writes without a migration skip.
   const mutationsBefore = h.settings.mutations.length
@@ -431,7 +434,7 @@ await checkAsync('V20: adopt + prune-user-extra deletes a plan-listed user-extra
   const plan = parsePlan((await h.invoke('migrate plan --adopt --prune-user-extra')).text)
   const applied = await h.invoke(`migrate apply --adopt --prune-user-extra --plan ${plan.planHash} --confirm ${plan.confirmCode} --ack-managed`)
   assert.equal(applied.kind, 'success', applied.text)
-  assert.deepEqual(idsOf(h.settings, 'opencode-go'), ['deepseek-v4.1-flash'], 'the plan-listed user-extra id was removed')
+  assert.deepEqual(idsOf(h.settings, 'opencode-go'), ['deepseek-v4.1-flash', 'grok-4.7', 'qwen4-max'], 'the plan-listed user-extra id was removed')
 
   // Refusal paths first: all zero writes.
   const before = h.settings.mutations.length
@@ -594,7 +597,7 @@ await checkAsync('P2-1: default apply→rollback restores the exact pre-apply se
   assert.equal(entry.preManagedSection.api, 'openai-completions')
   assert.equal(entry.preManagedSection.baseURL, before.baseURL)
   assert.equal(entry.preManagedSection.displayName, 'OpenCode Go')
-  assert.deepEqual(entry.appliedAddedIds, ['deepseek-v4.1-flash'])
+  assert.deepEqual(entry.appliedAddedIds, ['deepseek-v4.1-flash', 'grok-4.7', 'qwen4-max'], 'single-route desired adds every absent official id')
   assert.equal(entry.preManagedSection.models.length, 1)
   assert.ok(h.migrationStore.record.backup?.routes['opencode-go']?.section, 'backup retained after success')
 
@@ -677,8 +680,8 @@ await checkAsync('P2-5: apply → 3 go rounds (no-change + upstream change + rev
   assert.equal(applied.kind, 'success', applied.text)
 
   const keys = [...h.ownership.data.keys()].sort()
-  assert.equal(keys.length, 3, 'chat/msg/resp ledger entries exist')
-  // Snapshot of ONLY the migration-owned fields across all three entries.
+  assert.equal(keys.length, 1, 'only the managed route carries a ledger entry (0.12.0 single route)')
+  // Snapshot of ONLY the migration-owned fields across the entry.
   const snapshotOf = () => Object.fromEntries(keys.map((k) => {
     const e = h.ownership.data.get(k)
     return [k, JSON.stringify({

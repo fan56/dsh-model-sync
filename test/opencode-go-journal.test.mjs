@@ -177,7 +177,12 @@ function recordPersister(migrationStore, settings, opts = {}) {
     const prior = await migrationStore.read()
     const desc = settings.describe().find((d) => d.ns === 'llm-pi-ai')
     const sections = readGoProviderSections(desc, ROUTE_IDS)
-    const appliedIdentityRoutes = prior?.appliedIdentityRoutes ?? Object.keys(sections ?? {})
+    // Mirror of the 0.12.0 index.ts fix: shrink the identity route set to the
+    // sections that still exist, so unset legacy routes never leave a phantom
+    // `{}` entry that flips the gate to drifted forever.
+    const presentRoutes = Object.keys(sections ?? {})
+    const appliedIdentityRoutes = (prior?.appliedIdentityRoutes ?? presentRoutes)
+      .filter((routeName) => presentRoutes.includes(routeName))
     const identity = fingerprintGoIdentity(sections, appliedIdentityRoutes)
     const appliedManagedIds = { ...(prior?.appliedManagedIds ?? {}), [route]: [...managedIds].sort() }
     await migrationStore.write({
@@ -354,8 +359,10 @@ await checkAsync('S1: absent first round journals the one write; next round reco
   assert.equal((await h.status()).state, 'applied', 'gate is open, not permanently closed')
   const chat = await h.ownershipBase.read(goOwnershipKey('opencode-go', FP))
   assert.ok(chat?.managed['hy4-flash-free'], 'ledger re-committed with the managed id')
-  assert.ok(idsOf(h.settings, 'opencode-go-msg').includes('qwen4-max'))
-  assert.ok(idsOf(h.settings, 'opencode-go-resp').includes('grok-4.7'))
+  // 0.12.0 single route: every official entry lands on opencode-go.
+  assert.ok(idsOf(h.settings, 'opencode-go').includes('hy4-flash-free'))
+  assert.ok(idsOf(h.settings, 'opencode-go').includes('qwen4-max'))
+  assert.ok(idsOf(h.settings, 'opencode-go').includes('grok-4.7'))
 })
 
 // ---------------------------------------------------------------------------
@@ -389,14 +396,14 @@ await checkAsync('K1: mutate-then-ledger interruption converges next round; mode
   const h = await makeHarness({ migrationRecord: appliedRecord(seed), fault: { ledgerWrite: true } })
   const first = await h.round()
   assert.equal(first.reason, 'write-failed')
-  assert.equal(first.write.failedRoutes.length, 3, first.text)
+  assert.equal(first.write.failedRoutes.length, 1, first.text)
   assert.match(first.text, /settings-written-unaccounted/)
-  assert.equal((await h.journalStore.list(PROFILE)).length, 3)
+  assert.equal((await h.journalStore.list(PROFILE)).length, 1)
 
   h.fault.ledgerWrite = false
   const second = await h.round()
   assert.equal(second.reason, 'completed')
-  assert.equal(second.journal.reconciled.length, 3)
+  assert.equal(second.journal.reconciled.length, 1)
   assert.deepEqual(await h.journalStore.list(PROFILE), [])
   const chat = await h.ownershipBase.read(goOwnershipKey('opencode-go', FP))
   assert.ok(chat?.managed['hy4-flash-free'], 'model is now ledger-managed (not user-owned)')
@@ -422,7 +429,7 @@ await checkAsync('S2: new model written with ledger failure becomes managed afte
 
   h.fault.ledgerWrite = false
   const second = await h.round()
-  assert.equal(second.journal.reconciled.length, 3)
+  assert.equal(second.journal.reconciled.length, 1)
   const chat = await h.ownershipBase.read(goOwnershipKey('opencode-go', FP))
   assert.ok(chat.managed['new-model'], 'new model is now in the ledger → plugin-managed')
 
@@ -484,7 +491,7 @@ await checkAsync('stale journal: user-edited current value → journal discarded
   const seed = mockSettings()
   const h = await makeHarness({ migrationRecord: appliedRecord(seed), fault: { ledgerWrite: true } })
   await h.round()
-  assert.equal((await h.journalStore.list(PROFILE)).length, 3)
+  assert.equal((await h.journalStore.list(PROFILE)).length, 1)
   const userModel = { id: 'hand-written', name: 'user' }
   h.settings.userEdit('opencode-go', [userModel])
   h.fault.ledgerWrite = false
@@ -524,7 +531,7 @@ await checkAsync('reconcile store failure keeps the journal for a later retry', 
   const seed = mockSettings()
   const h = await makeHarness({ migrationRecord: appliedRecord(seed), fault: { ledgerWrite: true } })
   await h.round()
-  assert.equal((await h.journalStore.list(PROFILE)).length, 3)
+  assert.equal((await h.journalStore.list(PROFILE)).length, 1)
   const result = await reconcileJournals({
     journalStore: h.journalStore,
     ownershipStore: h.ownershipStore,
@@ -534,7 +541,7 @@ await checkAsync('reconcile store failure keeps the journal for a later retry', 
   })
   assert.equal(result.reconciled.length, 0)
   assert.ok(result.notices.some((n) => n.code === 'journal-reconcile-failed'))
-  assert.equal((await h.journalStore.list(PROFILE)).length, 3, 'journals kept on reconcile failure')
+  assert.equal((await h.journalStore.list(PROFILE)).length, 1, 'journals kept on reconcile failure')
 })
 
 // ---------------------------------------------------------------------------
@@ -606,7 +613,7 @@ await checkAsync('N-2: list failure surfaces journal-list-failed, skips reconcil
   const seed = mockSettings()
   const h = await makeHarness({ migrationRecord: appliedRecord(seed), fault: { ledgerWrite: true } })
   await h.round()
-  assert.equal((await h.journalStore.list(PROFILE)).length, 3, 'premise: journals survive a ledger failure')
+  assert.equal((await h.journalStore.list(PROFILE)).length, 1, 'premise: journals survive a ledger failure')
   const inner = h.journalStore
   let failList = true
   const failingStore = {
@@ -627,7 +634,7 @@ await checkAsync('N-2: list failure surfaces journal-list-failed, skips reconcil
   assert.ok(skipped.notices.some((n) => n.code === 'journal-list-failed'), 'enumeration failure is a recognizable notice')
   assert.match(skipped.lines.join('\n'), /journal-list-failed/, 'notice is visible in the round lines')
   assert.equal(recorded, 0, 'no ledger/record re-commit when enumeration failed')
-  assert.equal((await h.journalStore.list(PROFILE)).length, 3, 'journals kept, not treated as "no journal"')
+  assert.equal((await h.journalStore.list(PROFILE)).length, 1, 'journals kept, not treated as "no journal"')
 
   // The notice must also be visible through the real round/report surface.
   const gated = await h.round({ journalStore: failingStore })
@@ -638,7 +645,7 @@ await checkAsync('N-2: list failure surfaces journal-list-failed, skips reconcil
   h.fault.ledgerWrite = false
   const recovered = await h.round({ journalStore: failingStore })
   assert.equal(recovered.reason, 'completed', recovered.text)
-  assert.equal(recovered.journal.reconciled.length, 3, 'recovery converges the kept journals')
+  assert.equal(recovered.journal.reconciled.length, 1, 'recovery converges the kept journals')
   assert.deepEqual(await h.journalStore.list(PROFILE), [])
 })
 
@@ -698,7 +705,7 @@ await checkAsync('journal write failure: zero settings/ledger/fingerprint writes
   assert.equal(first.write.settingsLandedRoutes.length, 0, 'no settings mutate landed')
   assert.equal(first.write.writtenRoutes.length, 0)
   assert.deepEqual(first.write.failedRoutes.map((f) => f.reason).sort(),
-    ['journal-unavailable', 'journal-unavailable', 'journal-unavailable'])
+    ['journal-unavailable'])
   assert.ok(first.write.report.some((e) => e.code === 'journal-unavailable'), first.text)
   assert.match(first.text, /journal-unavailable/)
   assert.equal(h.settings.mutations.length, 0, 'zero settings writes')
@@ -709,8 +716,8 @@ await checkAsync('journal write failure: zero settings/ledger/fingerprint writes
   failWrite = false
   const second = await h.round({ journalStore: failingStore })
   assert.equal(second.reason, 'completed', second.text)
-  assert.equal(second.write.writtenRoutes.length, 3)
-  assert.equal(h.settings.mutations.length, 3, 'journal recovery unblocks the normal write path')
+  assert.equal(second.write.writtenRoutes.length, 1)
+  assert.equal(h.settings.mutations.length, 1, 'journal recovery unblocks the normal write path')
   assert.deepEqual(await h.journalStore.list(PROFILE), [], 'fully accounted write closes its journal')
   assert.ok((await h.migrationStore.read())?.appliedIdentity !== undefined)
 })
@@ -719,19 +726,19 @@ await checkAsync('journal write failure: zero settings/ledger/fingerprint writes
 // 8. Healthy path: journals written and cleaned; no extra settings writes
 // ---------------------------------------------------------------------------
 
-await checkAsync('healthy path: three routes write, journals removed, second round idempotent', async () => {
+await checkAsync('healthy path: the managed route writes, journals removed, second round idempotent', async () => {
   const h = await makeHarness()
   const first = await h.round()
   assert.equal(first.reason, 'completed')
-  assert.deepEqual(first.write.writtenRoutes.sort(), ['opencode-go', 'opencode-go-msg', 'opencode-go-resp'])
-  assert.equal(h.settings.mutations.length, 3)
+  assert.deepEqual(first.write.writtenRoutes.sort(), ['opencode-go'])
+  assert.equal(h.settings.mutations.length, 1)
   assert.deepEqual(await h.journalStore.list(PROFILE), [], 'no journal left on a fully accounted write')
   assert.ok((await h.migrationStore.read())?.appliedIdentity !== undefined)
 
   const second = await h.round()
   assert.equal(second.reason, 'completed')
   assert.deepEqual(second.write.writtenRoutes, [], 'second round is a no-change round')
-  assert.equal(h.settings.mutations.length, 3, 'no extra settings writes')
+  assert.equal(h.settings.mutations.length, 1, 'no extra settings writes')
   assert.deepEqual(await h.journalStore.list(PROFILE), [])
   assert.equal(formatReconcileSummary({ reconciled: [], discarded: [], notices: [], lines: [] }), '')
 })
@@ -744,7 +751,7 @@ await checkAsync('migrate rollback clears the profile journal after undoing sett
   const seed = mockSettings()
   const h = await makeHarness({ migrationRecord: appliedRecord(seed), fault: { ledgerWrite: true } })
   await h.round()
-  assert.equal((await h.journalStore.list(PROFILE)).length, 3, 'premise: journals exist')
+  assert.equal((await h.journalStore.list(PROFILE)).length, 1, 'premise: journals exist')
   h.migrationStore.set({
     planHash: 'plan-clear', appliedFingerprint: 'fp', legacyFingerprint: 'legacy',
     backup: { planHash: 'plan-clear', capturedAt: 0, routes: {} },
@@ -846,7 +853,7 @@ await checkAsync('journal wired: ledger-read lock timeout still reports store-lo
   const result = await h.round()
   assert.equal(result.reason, 'write-failed')
   assert.deepEqual(result.write.failedRoutes.map((f) => f.reason), [
-    'store-lock-timeout', 'store-lock-timeout', 'store-lock-timeout',
+    'store-lock-timeout',
   ])
   assert.deepEqual(h.settings.mutations, [], 'lock timeout produces zero settings writes')
   assert.deepEqual(await h.journalStore.list(PROFILE), [], 'no journal written after a failed ledger read')

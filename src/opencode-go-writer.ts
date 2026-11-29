@@ -20,6 +20,7 @@ import type { GoRouteSlot } from './opencode-go-grouping.ts'
 import {
   goOwnershipKey,
   profileHash,
+  GO_LEGACY_ROUTE_FIELDS,
   type GoManagedModel,
   type GoOwnershipEntry,
   type GoPlanReportEntry,
@@ -42,11 +43,12 @@ import {
 import { fingerprintSection } from './opencode-go-migration.ts'
 
 const SETTINGS_CONFLICT = 'SETTINGS_CONFLICT'
-// O1-minimal: `displayName` is a display field, NOT an identity/ownership field.
-// It is deliberately kept out of this set so it matches the planner's
-// OWNERSHIP_FIELDS (detectConflict), which never checks it. A display-name-only
-// upstream change must not make the writer rewrite the route's identity fields.
-const OWNED_FIELDS = ['api', 'baseURL', 'apiKeyEnv'] as const
+// 0.12.0 catalog-reuse: the ONLY route field the writer sets is `apiKeyEnv`.
+// `api`/`baseURL` must stay UNSET (they make the host build the provider from
+// the bare PROTOCOLS implementation — missing `x-opencode-session` → HTTP 400
+// — instead of pi-ai's builtin catalog provider), and `displayName` is a
+// display field deliberately never rewritten so a user rename survives.
+const OWNED_FIELDS = ['apiKeyEnv'] as const
 
 // O1-minimal: a settings.mutate can land while the ledger/record write after it
 // fails. That route is NOT a clean success (no ledger => next round keeps it as
@@ -543,10 +545,11 @@ interface RouteOps {
 }
 
 /**
- * Build one route's ops. `set api/baseURL/displayName/apiKeyEnv/models` (or a
- * whole-route `unset`) all go into ONE mutate, so a route never ends up with
- * fields from one round and models from another (§6.2.4 atomicity).
- * Returns `undefined` when nothing would change (`profilesEqual` gate).
+ * Build one route's ops. Set `apiKeyEnv` + unset any legacy `api`/`baseURL`
+ * (or a whole-route `unset`) + set `models`, all in ONE mutate, so a route
+ * never ends up with fields from one round and models from another
+ * (§6.2.4 atomicity). Returns `undefined` when nothing would change
+ * (`profilesEqual` gate).
  */
 async function buildRouteOps(
   planned: GoPlannedRoute,
@@ -580,6 +583,15 @@ async function buildRouteOps(
     for (const field of OWNED_FIELDS) {
       if (data?.[field] !== planned.fields[field]) {
         ops.push({ op: 'set', path: ['providers', planned.route, field], value: planned.fields[field] })
+      }
+    }
+    // Catalog-reuse: a route still carrying the 0.11.x `api`/`baseURL` fields
+    // gets them unset — with any `api` present the host leaves pi-ai's builtin
+    // catalog provider (and its x-opencode-session wrapping) behind.
+    for (const field of GO_LEGACY_ROUTE_FIELDS) {
+      const value = data?.[field]
+      if (value !== undefined && value !== '') {
+        ops.push({ op: 'unset', path: ['providers', planned.route, field] })
       }
     }
     const currentRaw = sortedModels(rawModels(desc, planned.route))
