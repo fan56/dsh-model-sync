@@ -39,7 +39,16 @@ export const ZAI_CODING_CN_MODELS_URL = 'https://open.bigmodel.cn/api/coding/paa
 export const ZAI_CODING_CN_DEFAULT_BASE_URL = 'https://open.bigmodel.cn/api/coding/paas/v4'
 export const ZAI_MODELS_URL = 'https://api.z.ai/api/coding/paas/v4/models'
 export const ZAI_DEFAULT_BASE_URL = 'https://api.z.ai/api/coding/paas/v4'
-export const ZAI_USER_AGENT = 'dsh-model-sync/0.16.0'
+export const ZAI_USER_AGENT = 'dsh-model-sync/0.16.1'
+
+export const DEFAULT_ZAI_FALLBACK_REASONING_EFFORTS: Readonly<Record<string, string | null>> = {
+  off: null,
+  low: 'low',
+  high: 'high',
+  max: 'max',
+}
+
+const GLM_EXTENDED_REASONING_RE = /^glm-(?:[6-9]|\d{2,}|5\.(?:[2-9]|\d{2,}))/i
 
 export const ZAI_ROUTE_COMPAT: Readonly<Record<string, unknown>> = {
   supportsStore: false,
@@ -281,12 +290,14 @@ export function deriveZaiBaseUrl(modelsUrl: string | undefined, fallback: string
 }
 
 /**
- * Build `dsh-llm-pi-ai`-valid `reasoningEfforts` from a host `pi-ai` hint.
+ * Build `dsh-llm-pi-ai`-valid `reasoningEfforts` from a host `pi-ai` hint,
+ * falling back to `{ off: null, low: 'low', high: 'high', max: 'max' }` when
+ * no explicit non-off levels exist so every model exposes a think-level toggle.
  * Non-`off` levels NEVER emit `null` (`dsh-llm-pi-ai` strict schema rejects
  * null wire values for any level except `off`).
  */
-export function buildZaiReasoningEfforts(hint: PiAiModelHint): Record<string, string | null> | undefined {
-  if (hint.thinkingLevelMap !== undefined) {
+export function buildZaiReasoningEfforts(hint?: PiAiModelHint): Record<string, string | null> {
+  if (hint?.thinkingLevelMap !== undefined) {
     const efforts: Record<string, string | null> = {}
     let hasNonOff = false
     for (const [level, wire] of Object.entries(hint.thinkingLevelMap)) {
@@ -301,12 +312,9 @@ export function buildZaiReasoningEfforts(hint: PiAiModelHint): Record<string, st
         hasNonOff = true
       }
     }
-    return hasNonOff ? efforts : undefined
+    if (hasNonOff) return efforts
   }
-  if (hint.reasoning === true) {
-    return { off: null, high: 'high' }
-  }
-  return undefined
+  return { ...DEFAULT_ZAI_FALLBACK_REASONING_EFFORTS }
 }
 
 /** Map one official Z.AI model record + optional host pi-ai hint to a profile. */
@@ -335,12 +343,7 @@ export function mapZaiRecordToCustomProfile(
     profile.input = [...hint.input]
   }
 
-  if (hint !== undefined) {
-    const efforts = buildZaiReasoningEfforts(hint)
-    if (efforts !== undefined) {
-      profile.reasoningEfforts = efforts
-    }
-  }
+  profile.reasoningEfforts = buildZaiReasoningEfforts(hint)
 
   if (hint?.compat !== undefined) {
     const filtered = filterOfferedCompat('openai-completions', hint.compat)
@@ -355,6 +358,8 @@ export function mapZaiRecordToCustomProfile(
         profile.compat = overrides as SettingsModelProfile['compat']
       }
     }
+  } else if (hint === undefined && GLM_EXTENDED_REASONING_RE.test(record.id)) {
+    profile.compat = { supportsReasoningEffort: true }
   }
 
   return profile

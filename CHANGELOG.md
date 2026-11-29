@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.1] - 2026-11-29
+
+### Changed
+
+- **Default `off / low / high / max` `reasoningEfforts` fallback on all Official Sync models.** Both OpenCode Go and Z.AI adapters now guarantee every model in Managed Custom Providers carries a valid `reasoningEfforts` map (`{ off: null, low: 'low', high: 'high', max: 'max' }` whenever upstream or host `pi-ai` hints omit non-`off` levels), and unknown `glm-5.2+` Z.AI models (such as `glm-5.4` and `glm-5.3-flashx`) receive `compat.supportsReasoningEffort: true` so think-level selection works out of the box.
+
 ## [0.16.0] - 2026-11-29
 
 ### Added
