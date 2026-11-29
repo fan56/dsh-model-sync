@@ -161,6 +161,11 @@ function createHarness({
     async write(key, entry) { ledgerData.set(key, structuredClone(entry)) },
     async delete(key) { ledgerData.delete(key) },
   }
+  // 0.12.1: discoverModels answers from the SAME payload sequence the fetch
+  // will serve next — at discovery time `fetchCalls.length` fetches have run,
+  // so the payload for the upcoming round N is payloads[min(N-1, len-1)].
+  const servedPayload = () => payloads === undefined ? OFFICIAL
+    : payloads[Math.min(fetchCalls.length, payloads.length - 1)] ?? OFFICIAL
   const fetchImpl = async (url) => {
     fetchCalls.push(url)
     const payload = payloads === undefined ? OFFICIAL
@@ -173,6 +178,25 @@ function createHarness({
     [GO_OWNERSHIP_STORE_SERVICE]: ownership,
     [GO_OVERRIDE_STORER_SERVICE]: { async read() { return undefined }, async updateOverrides() {} },
     [GO_FETCH_SERVICE]: fetchImpl,
+    // 0.12.1: the fake host llm adapter answers model discovery from its
+    // in-memory catalog (the payload the next fetch will serve).
+    llm: {
+      discoverModels: async (_settingsNs, request) => {
+        if (request?.provider !== 'opencode-go') return []
+        // The fake host catalog = served payload ∪ configured route ids (the
+        // fixture user-written ids live on catalog-knowing hosts in these
+        // tests; lag shapes override this seam explicitly).
+        const known = new Set(servedPayload().data.map((entry) => entry.id))
+        for (const section of Object.values(initialRoutes)) {
+          if (section !== null && typeof section === 'object' && Array.isArray(section.models)) {
+            for (const model of section.models) {
+              if (model !== null && typeof model === 'object' && typeof model.id === 'string') known.add(model.id)
+            }
+          }
+        }
+        return [...known].map((id) => ({ id, name: id }))
+      },
+    },
     [GO_SCHEDULER_TIMERS_SERVICE]: {
       setTimeout(fn, ms) { const handle = { fn, ms }; timers.push(handle); return handle },
       clearTimeout(handle) { const i = timers.indexOf(handle); if (i >= 0) timers.splice(i, 1) },
@@ -412,14 +436,20 @@ await checkAsync('§14.7.4: external identity edit → drifted, zero writes and 
   h.dispose()
 })
 
-await checkAsync('§14.7.4: external models edit → gate stays open and models are repaired', async () => {
+await checkAsync('§14.7.4: external models edit → gate stays open; a host-unknown user id fails the route closed (H5)', async () => {
   const h = createHarness({ initialRoutes: INITIAL, migrationRecord: seededRecord(INITIAL) })
   h.settings.state.get('opencode-go').models.push({ id: 'user-added', name: 'user-added' })
   const before = h.settings.mutations.length
   const result = await h.invoke('go')
   assert.ok(!result.text.includes('migration gate'), result.text)
-  assert.ok(h.settings.mutations.length > before, 'repair write landed')
-  assert.ok(idsOf(h.settings, 'opencode-go').includes('user-added'), 'models edit handled by owner semantics, not closure')
+  // 0.12.1 H5 (fail-closed): `user-added` is not in the host runtime catalog,
+  // so WRITING the repaired models array would be rejected wholesale by the
+  // host. The route is refused with an actionable error, zero writes, and the
+  // user's id is kept verbatim — repair resumes once the id moves to a custom
+  // route or the host catalog catches up.
+  assert.match(result.text, /host-catalog-unknown-models/, result.text)
+  assert.equal(h.settings.mutations.length, before, 'zero settings writes for the poisoned route')
+  assert.ok(idsOf(h.settings, 'opencode-go').includes('user-added'), 'user id kept verbatim (never removed by the refusal)')
   h.dispose()
 })
 

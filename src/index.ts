@@ -116,6 +116,13 @@ import {
 } from './opencode-go-migration.ts'
 import { goOwnershipKey } from './opencode-go-planner.ts'
 import {
+  ownWriteRecordUpdate,
+} from './opencode-go-migration.ts'
+import {
+  loadHostGoCatalogIds,
+  type HostCatalogLlmSeam,
+} from './opencode-go-host-catalog.ts'
+import {
   applyMigration,
   buildMigrationPlanFromDeps,
   formatMigrationPlan,
@@ -149,6 +156,14 @@ export const GO_MIGRATION_REF_WRITER_SERVICE = 'goMigrationRefWriter'
 /** Public (unauthenticated) official catalog ids for id classification (design §14.2).
  *  `undefined` ⇒ fail-closed `unclassified`. Tests inject an array/function. */
 export const GO_MIGRATION_PUBLIC_CATALOG_SERVICE = 'goMigrationPublicCatalog'
+/**
+ * 0.12.1 seam: host runtime catalog ids for opencode-go (from the host llm
+ * adapter's in-memory catalog via `llm.discoverModels`). Tests inject an
+ * array, `null` (fail-closed shape) or an async function; production resolves
+ * through the llm seam at each call site so a host adapter swap is picked up
+ * live.
+ */
+export const GO_HOST_CATALOG_SERVICE = 'goHostCatalog'
 /** Capability flag: when true, `--adopt` is refused and plan mode is adopt-disabled. */
 export const GO_MIGRATION_ADOPT_DISABLED_SERVICE = 'goMigrationAdoptDisabled'
 /** Optional override for the single-flight check (tests inject an in-flight mutex). */
@@ -319,10 +334,15 @@ interface ModelSyncConfigValue {
   }
 }
 
-/** The llm seam as this plugin needs it (overlay mode). */
+/** The llm seam as this plugin needs it (overlay mode + 0.12.1 host catalog). */
 interface LlmSeam {
   listProviders?(): readonly { id: string }[]
   listModels?(provider: string): Promise<readonly { id: string }[]>
+  discoverModels?(
+    settingsNs: string,
+    request: { provider?: string; baseURL?: string; api?: string; apiKey?: string },
+    signal?: AbortSignal,
+  ): Promise<readonly { id: string }[]>
 }
 
 /** The catalog-refresh seam exposed by the patched dsh-llm-pi-ai adapter. */
@@ -563,7 +583,11 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
     }
     let record: MigrationRecord | undefined
     try {
-      record = await store?.read()
+      // H4: strict status reads (the per-mutate second gate) use readStrict —
+      // a store error must reach the caller as a refusal, never as "no record".
+      record = opts.strict === true && store !== undefined && store.readStrict !== undefined
+        ? await store.readStrict()
+        : await store?.read()
     } catch (err) {
       if (opts.strict === true) throw err
       record = undefined // unreadable ⇒ conservative legacy detection
@@ -995,6 +1019,8 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
       ownershipStore,
       overrideStorer,
       logger: ctx.logger as unknown as Logger,
+      // 0.12.1: the host runtime catalog (fail-closed round when null).
+      hostCatalogIds: await resolveHostCatalogIds(ctx),
       // The explicit `adopt` command honours the master switch: disabled means
       // zero writes (design §6.2.6). runGoSyncRound checks `enabled` first.
       config: options.adopt === true ? { ...value, adoptExisting: true } : value,
@@ -1012,41 +1038,32 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
       reloadMigration: () => loadMigrationStatus({ keyFingerprint, strict: true }),
       // §14.7.4: settings → ledger → fingerprint, all through the same
       // models-store queue; only successful own writes reach this callback.
-      onOwnWrite: async (route, managedIds) => {
+      // H4: NO catch here. A strict read failure (or a read-only store) must
+      // reach the writer's recordOwnWrite, which reports
+      // settings-written-unaccounted and KEEPS the C2 write-ahead journal so
+      // the next round's reconciliation re-commits the record — swallowing the
+      // error here made recordOwnWrite report success and delete the journal,
+      // leaving the gate drifted with no recovery (the old "self-heal" comment
+      // was wrong: fingerprintHealed only fires on an identity MATCH, and this
+      // write is exactly what changed the identity).
+      onOwnWrite: async (route, managedIds, info) => {
         const store = migrationStore()
-        if (typeof store.write !== 'function') return // read-only injected store
-        let record: MigrationRecord | undefined
-        try {
-          record = await store.read()
-        } catch {
-          return // cannot merge safely; the next round's self-heal covers it
+        if (typeof store.write !== 'function') {
+          throw new Error('migration store is read-only; the migration record cannot be persisted')
         }
-        const goRoutes = Object.values(value.routes ?? {})
+        const record = typeof store.readStrict === 'function'
+          ? await store.readStrict()
+          : await store.read()
         const liveDesc = rawSettings()?.describe().find((d) => d.ns === 'llm-pi-ai')
-        const sections = readGoProviderSections(liveDesc, goRoutes)
-        // Catalog-reuse (0.12.0): legacy protocol routes disappear from
-        // settings once sync unsets them. Keeping their names in
-        // appliedIdentityRoutes would make `fingerprintGoIdentity` fill them
-        // with `{}` — a route set the persisted identity was never computed
-        // over — and the gate would read `drifted` forever. Shrink the route
-        // set to the sections that still exist so the identity, the stored
-        // route set, and the next round's status read all agree.
-        const presentRoutes = Object.keys(sections ?? {})
-        const appliedIdentityRoutes = (record?.appliedIdentityRoutes ?? presentRoutes)
-          .filter((route) => presentRoutes.includes(route))
-        const appliedManagedIds = { ...(record?.appliedManagedIds ?? {}), [route]: [...managedIds].sort() }
-        // Same helper + route-set convention as loadMigrationStatus: a normal
-        // onboarding/own write must not look like a fingerprint drift next round.
-        const { identity, appliedFingerprint } = appliedFingerprintFieldsOf(
-          sections, { ...(record ?? {}), appliedIdentityRoutes }, appliedManagedIds,
-        )
-        await store.write({
-          ...(record ?? {}),
-          appliedIdentity: identity,
-          appliedIdentityRoutes,
-          appliedManagedIds,
-          appliedFingerprint,
+        const next = ownWriteRecordUpdate({
+          record,
+          source: liveDesc,
+          routes: Object.values(value.routes ?? {}),
+          route,
+          managedIds,
+          unset: info?.unset === true,
         })
+        await store.write(next)
       },
     })
   }
@@ -1104,6 +1121,29 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
   // -----------------------------------------------------------------------
   type MigrateEntries = readonly GoModelRecord[] | (() => Promise<readonly GoModelRecord[]> | readonly GoModelRecord[])
   type PublicCatalog = readonly string[] | (() => Promise<readonly string[]> | readonly string[])
+  type HostCatalogSource = readonly string[] | null | (() => Promise<readonly string[] | null> | readonly string[] | null)
+
+  /**
+   * 0.12.1: the host runtime catalog ids for opencode-go, read live from the
+   * host llm adapter (`llm.discoverModels('llm-pi-ai', { provider })` — the
+   * adapter answers from its in-memory installed catalog with no network and
+   * no credential; that catalog is exactly what the host validates route
+   * models against). `null` = unknown: every WRITE path fails closed on it,
+   * the read-only diagnostic degrades. Test seam: GO_HOST_CATALOG_SERVICE.
+   */
+  const resolveHostCatalogIds = async (from: Context): Promise<readonly string[] | null> => {
+    const injected = from.get(GO_HOST_CATALOG_SERVICE) as HostCatalogSource | undefined
+    if (Array.isArray(injected)) return injected
+    if (injected === null) return null
+    if (typeof injected === 'function') return await injected()
+    const llm = from.get('llm') as HostCatalogLlmSeam | undefined
+    const result = await loadHostGoCatalogIds(llm)
+    if (!result.ok) {
+      from.logger.warn('model-sync: host-catalog-unavailable (%s): %s', result.reason, result.message)
+      return null
+    }
+    return result.ids
+  }
 
   /** Resolve the official listing through an injectable seam (tests: a fixture array). */
   const resolveMigrateEntries = async (
@@ -1175,6 +1215,20 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
     // status/rollback never need the official listing: no fetch, no extra I/O.
     const entries = needsEntries ? await resolveMigrateEntries(value, apiKey) : []
     const publicCatalogIds = needsEntries ? await resolvePublicCatalogIds(value, entries) : undefined
+    // 0.12.1: plan/apply need the host runtime catalog (fail-closed without
+    // it); status/rollback are read/restore-only and never resolve it. The
+    // offline-fixture convention (V16) is the FALLBACK here: only when no
+    // GO_HOST_CATALOG_SERVICE seam is injected do the injected official
+    // entries themselves define the catalog — `migrate plan` stays
+    // zero-fetch/offline in fixture harnesses that predate the seam.
+    const hostCatalogIds = needsEntries
+      ? (ctx.get(GO_HOST_CATALOG_SERVICE) !== undefined
+        ? await resolveHostCatalogIds(target)
+        : entries.map((entry) => entry.id))
+      : undefined
+    if (needsEntries && hostCatalogIds === null) {
+      throw new Error('host runtime catalog unavailable (host-catalog-unavailable): 宿主 llm 目录不可读 — 为避免写入宿主不认识的模型 id，已拒绝规划/写入（fail-closed）')
+    }
     const adoptDisabled = ctx.get(GO_MIGRATION_ADOPT_DISABLED_SERVICE) === true
       || settings === undefined || typeof settings.mutate !== 'function'
     return {
@@ -1184,6 +1238,7 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
       logger: target.logger as unknown as Logger,
       entries,
       publicCatalogIds,
+      hostCatalogIds,
       routes: value.routes,
       ref: value.ref,
       keyFingerprint: fingerprintKey(typeof apiKey === 'string' ? apiKey.trim() : ''),
@@ -1391,6 +1446,9 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
       }),
       resolveEntries: (apiKey) => resolveMigrateEntries(value, apiKey),
       resolvePublicCatalogIds: (_apiKey, entries) => resolvePublicCatalogIds(value, entries),
+      // 0.12.1: the one-shot aborts (zero writes) when the host runtime
+      // catalog cannot be read — never fail open onto the full listing.
+      resolveHostCatalogIds: () => resolveHostCatalogIds(target),
       resolveAsk: () => {
         try {
           return target.get('userQuestions') as AskServiceShape | undefined
@@ -1594,6 +1652,9 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
                 // text carries the actionable "settings changed, next round
                 // retries" guidance; no backoff is scheduled for it.
                 || outcome.reason === 'settings-changed-during-sync'
+                // 0.12.1: the host runtime catalog was unreadable — the round
+                // failed closed (zero writes) and the user must see why.
+                || outcome.reason === 'host-catalog-unavailable'
                 // O1-minimal: failedRoutes (e.g. settings written but the ledger
                 // failed) are a real failure even if other routes wrote. Callers
                 // that only read `kind` must see `error`; the actionable reason
@@ -1645,7 +1706,13 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
               desc,
               'opencode-go',
             )
-            const report = await runGoDiagnostic({ apiKey, descriptor: desc })
+            // 0.12.1: lag comparison uses the live host runtime catalog (null
+            // tolerated — the diagnostic is read-only and degrades instead of
+            // failing closed) and the RESOLVED go.routes (M2: custom chat
+            // route names are diagnosed correctly).
+            const { value: statusGoCfg } = readGoRuntimeConfig(config)
+            const hostCatalogIds = await resolveHostCatalogIds(cmdCtx)
+            const report = await runGoDiagnostic({ apiKey, descriptor: desc, routes: statusGoCfg.routes, hostCatalogIds })
             return { kind: 'success', text: `${ignored}${formatGoDiagnosticReport(report)}` } satisfies CommandResult
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error)

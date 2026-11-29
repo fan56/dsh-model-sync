@@ -47,6 +47,12 @@ export interface GoRouteDiff {
   added: string[]
   /** Profile ids absent from the official entitled set (managed route only). */
   missing: string[]
+  /**
+   * 0.12.1: official ids the HOST runtime catalog does not know (managed route
+   * only). These are host-side lag, not a plugin problem — sync never writes
+   * them (needs-host-catalog) and they auto-join after a host upgrade.
+   */
+  hostCatalogLag: string[]
   /** Legacy protocol route superseded by the single managed route. */
   superseded?: boolean
 }
@@ -59,6 +65,8 @@ export interface GoDiagnosticReport {
   keyFingerprint: string
   payloadHash?: string
   error?: GoSourceError
+  /** True when host runtime catalog ids were supplied (hostCatalogLag is meaningful). */
+  hostCatalogAvailable: boolean
   /** First entry = the managed route diff; remaining = legacy routes found. */
   routes: GoRouteDiff[]
 }
@@ -67,6 +75,12 @@ export interface GoDiagnosticReport {
 export interface BuildGoDiagnosticInput {
   source: GoSourceResult
   routes: readonly GoRouteConfig[]
+  /**
+   * Host runtime catalog ids for opencode-go. `undefined`/absent = unknown —
+   * no lag comparison is reported (the diagnostic is read-only, so unlike the
+   * write paths this degrades instead of failing closed).
+   */
+  hostCatalogIds?: readonly string[] | null
   generatedAt?: number
 }
 
@@ -94,13 +108,21 @@ function toRouteConfig(route: string, managed: boolean, providers: Record<string
  * The single managed route (`chat` slot) is always present (possibly empty);
  * the three legacy slot routes are listed only when they actually exist in
  * the profile. This is a pure read — the descriptor is never modified.
+ *
+ * M2: `routes` accepts the resolved go.routes config so a custom chat route
+ * name is diagnosed correctly; defaults to the standard slot routes.
  */
-export function readGoRoutesFromDescriptor(desc: GoSettingsDescriptor | undefined): GoRouteConfig[] {
+export function readGoRoutesFromDescriptor(
+  desc: GoSettingsDescriptor | undefined,
+  routes: Readonly<Record<string, string>> = GO_SLOT_ROUTES as unknown as Record<string, string>,
+): GoRouteConfig[] {
   const providers = desc?.user?.providers
   const table = isRecord(providers) ? providers : {}
-  const configs: GoRouteConfig[] = [toRouteConfig(GO_SLOT_ROUTES.chat, true, table)]
+  const chatRoute = routes.chat ?? GO_SLOT_ROUTES.chat
+  const configs: GoRouteConfig[] = [toRouteConfig(chatRoute, true, table)]
   for (const slot of ['msg', 'resp', 'google'] as const) {
-    const route = GO_SLOT_ROUTES[slot]
+    const route = routes[slot]
+    if (route === undefined || route === chatRoute) continue
     if (!isRecord(table[route])) continue
     configs.push(toRouteConfig(route, false, table))
   }
@@ -126,6 +148,15 @@ function missingFrom(left: readonly string[], right: readonly string[]): string[
 export function buildGoDiagnosticReport(input: BuildGoDiagnosticInput): GoDiagnosticReport {
   const available = input.source.ok
   const officialIds = available ? input.source.entries.map((entry) => entry.id) : []
+  // 0.12.1: official ids the host runtime catalog does not know (read-only
+  // comparison; when the catalog is unknown the lag list stays empty and the
+  // report says the comparison was skipped).
+  const hostCatalogIds = input.hostCatalogIds
+  const hostCatalogAvailable = Array.isArray(hostCatalogIds)
+  const hostSet = hostCatalogAvailable ? new Set(hostCatalogIds) : undefined
+  const hostCatalogLag = available && hostSet !== undefined
+    ? officialIds.filter((id) => !hostSet.has(id)).sort((a, b) => a.localeCompare(b))
+    : []
   const routes: GoRouteDiff[] = input.routes.map((config) => {
     if (config.managed) {
       const configured = config.configuredIds
@@ -135,6 +166,7 @@ export function buildGoDiagnosticReport(input: BuildGoDiagnosticInput): GoDiagno
         configured,
         added: available ? missingFrom(officialIds, configured) : [],
         missing: available ? missingFrom(configured, officialIds) : [],
+        hostCatalogLag,
       }
     }
     // Legacy protocol route: no official placement anymore; listed for the
@@ -145,6 +177,7 @@ export function buildGoDiagnosticReport(input: BuildGoDiagnosticInput): GoDiagno
       configured: config.configuredIds,
       added: [],
       missing: [],
+      hostCatalogLag: [],
       superseded: true,
     }
   })
@@ -154,6 +187,7 @@ export function buildGoDiagnosticReport(input: BuildGoDiagnosticInput): GoDiagno
     generatedAt: input.generatedAt ?? Date.now(),
     authStatus: input.source.authStatus,
     keyFingerprint: input.source.keyFingerprint,
+    hostCatalogAvailable,
     routes,
   }
   if (input.source.payloadHash !== undefined) report.payloadHash = input.source.payloadHash
@@ -167,6 +201,7 @@ export function formatGoDiagnosticReport(report: GoDiagnosticReport): string {
     'opencode-go official /v1/models diagnostic (read-only; no settings written)',
     `  authStatus: ${report.authStatus}`,
     `  keyFingerprint: ${report.keyFingerprint}`,
+    `  host catalog: ${report.hostCatalogAvailable ? 'available (lag comparison done)' : 'UNAVAILABLE — 宿主运行时目录未知，未做滞后对比'}`,
   ]
   if (report.payloadHash !== undefined) lines.push(`  payloadHash: ${report.payloadHash}`)
   if (report.error !== undefined) {
@@ -187,6 +222,15 @@ export function formatGoDiagnosticReport(report: GoDiagnosticReport): string {
       + `; +${route.added.join(', +') || 'none'}`
       + `; -${route.missing.join(', -') || 'none'}`,
     )
+    // 0.12.1: official-but-not-in-host-catalog is HOST-SIDE lag, deliberately
+    // listed apart from the configured diff — sync keeps these out of the
+    // route (needs-host-catalog) and they auto-join after a host upgrade.
+    if (route.hostCatalogLag.length > 0) {
+      lines.push(
+        `    host-catalog lag: ${route.hostCatalogLag.join(', ')}`
+        + ' — 官方 listing 有、宿主内置目录没有（宿主侧滞后，非本插件问题）；sync 不会写入，宿主升级后自动纳入',
+      )
+    }
   }
   return lines.join('\n')
 }
@@ -199,9 +243,13 @@ export function formatGoDiagnosticReport(report: GoDiagnosticReport): string {
 export interface RunGoDiagnosticOptions {
   apiKey?: string
   descriptor?: GoSettingsDescriptor | undefined
+  /** M2: resolved go.routes config (custom chat route names diagnose correctly). */
+  routes?: Readonly<Record<string, string>>
   url?: string
   timeoutMs?: number
   fetchImpl?: GoFetchLike
+  /** Host runtime catalog ids; absent/null = unknown (lag comparison skipped). */
+  hostCatalogIds?: readonly string[] | null
   generatedAt?: number
 }
 
@@ -218,6 +266,11 @@ export async function runGoDiagnostic(options: RunGoDiagnosticOptions = {}): Pro
     fetchImpl: options.fetchImpl,
     observedAt: options.generatedAt,
   })
-  const routes = readGoRoutesFromDescriptor(options.descriptor)
-  return buildGoDiagnosticReport({ source, routes, generatedAt: options.generatedAt })
+  const routes = readGoRoutesFromDescriptor(options.descriptor, options.routes)
+  return buildGoDiagnosticReport({
+    source,
+    routes,
+    hostCatalogIds: options.hostCatalogIds,
+    generatedAt: options.generatedAt,
+  })
 }

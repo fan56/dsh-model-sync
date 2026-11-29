@@ -187,6 +187,72 @@ await checkAsync('runGoDiagnostic with no key: no fetch, no-key status in report
   assert.deepEqual(report.routes[0].missing, [])
 })
 
+
+// ---------------------------------------------------------------------------
+// 0.12.1 host-catalog lag comparison + custom route names (M2)
+// ---------------------------------------------------------------------------
+
+check('host-catalog: official-but-not-in-host-catalog ids are listed apart from the configured diff', () => {
+  const report = buildGoDiagnosticReport({
+    source: okSource,
+    routes: readGoRoutesFromDescriptor(descriptor({
+      'opencode-go': { models: [{ id: 'deepseek-v4.1-flash' }] },
+    })),
+    // Host catalog covers every fixture id except beam-free — beam-free is
+    // not even in the fixture, so add it to the OFFICIAL side via a synthetic
+    // lag entry instead: the lag list = official ids the catalog lacks.
+    hostCatalogIds: ['deepseek-v4.1-flash', 'qwen4-max', 'grok-4.7', 'gemini-4-argon', 'beam-free'],
+    generatedAt: 42,
+  })
+  assert.equal(report.hostCatalogAvailable, true)
+  const managed = report.routes[0]
+  assert.deepEqual(managed.hostCatalogLag, [],
+    'fixture ids all covered; the dedicated lag check below injects a lag id via the source')
+  const text = formatGoDiagnosticReport(report)
+  assert.match(text, /host catalog: available/)
+  assert.ok(!text.includes('host-catalog lag:'), 'no lag line when the catalog covers everything')
+})
+
+check('host-catalog: an official id missing from the catalog lands in the lag list', () => {
+  const withLag = { ...okSource, entries: [...okSource.entries, { ...okSource.entries[0], id: 'beam-free' }] }
+  const report = buildGoDiagnosticReport({
+    source: withLag,
+    routes: readGoRoutesFromDescriptor(descriptor({ 'opencode-go': { models: [] } })),
+    hostCatalogIds: ['deepseek-v4.1-flash', 'qwen4-max', 'grok-4.7', 'gemini-4-argon'],
+  })
+  assert.deepEqual(report.routes[0].hostCatalogLag, ['beam-free'],
+    'beam-free is official but the host catalog does not know it (the asar-29 incident shape)')
+  const text = formatGoDiagnosticReport(report)
+  assert.match(text, /host-catalog lag: beam-free/)
+  assert.match(text, /宿主侧滞后，非本插件问题/)
+})
+
+check('host-catalog: unknown catalog degrades to an explicit UNAVAILABLE line (read-only, no fail-closed)', () => {
+  const report = buildGoDiagnosticReport({
+    source: okSource,
+    routes: readGoRoutesFromDescriptor(descriptor({ 'opencode-go': { models: [] } })),
+    hostCatalogIds: null,
+  })
+  assert.equal(report.hostCatalogAvailable, false)
+  assert.deepEqual(report.routes[0].hostCatalogLag, [])
+  assert.match(formatGoDiagnosticReport(report), /host catalog: UNAVAILABLE/)
+})
+
+check('M2: custom go.routes.chat name is diagnosed as the managed route', () => {
+  const report = buildGoDiagnosticReport({
+    source: okSource,
+    routes: readGoRoutesFromDescriptor(descriptor({
+      'my-go-route': { models: [{ id: 'deepseek-v4.1-flash' }] },
+      'opencode-go': { models: [{ id: 'legacy-handwritten' }] },
+    }), { chat: 'my-go-route', msg: 'opencode-go-msg', resp: 'opencode-go-resp', google: 'opencode-go-google' }),
+  })
+  assert.equal(report.routes[0].route, 'my-go-route', 'the custom chat route is the managed diff target')
+  assert.ok(report.routes[0].configured.includes('deepseek-v4.1-flash'))
+  // The standard-name section is NOT misreported as a legacy slot route here
+  // (it is simply not part of the configured go routes).
+  assert.equal(report.routes.some((r) => r.route === 'opencode-go'), false)
+})
+
 if (failed > 0) {
   console.error(`\n${failed} test(s) failed, ${passed} passed`)
   process.exit(1)

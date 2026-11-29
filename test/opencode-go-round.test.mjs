@@ -175,6 +175,16 @@ async function withHarness(fn, { initialRoutes = {}, configOverrides = {}, paylo
     [GO_OVERRIDE_STORER_SERVICE]: tempAccessor,
     [GO_FETCH_SERVICE]: fetchImpl,
     [GO_MIGRATION_STORE_SERVICE]: migrationStore,
+    // 0.12.1: the host llm adapter answers model-discovery from its in-memory
+    // catalog — the fake serves the fixture ids so the round's
+    // catalog-intersection sees exactly the official payload (no filtering).
+    // Catalog-failure shapes override this (or GO_HOST_CATALOG_SERVICE: null).
+    llm: {
+      discoverModels: async (_settingsNs, request) => {
+        if (request?.provider !== 'opencode-go') return []
+        return officialPayload.data.map((entry) => ({ id: entry.id, name: entry.name ?? entry.id }))
+      },
+    },
     // P1c-2: keep the go scheduler dormant in this command-path test — no real
     // timer may fire an extra round (the jitter window is otherwise 0–5s).
     [GO_SCHEDULER_TIMERS_SERVICE]: { setTimeout: () => ({ stub: true }), clearTimeout: () => {} },

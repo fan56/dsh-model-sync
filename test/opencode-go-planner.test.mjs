@@ -440,5 +440,136 @@ check('planner: inputs are never mutated', () => {
   assert.equal(JSON.stringify({ entries, currentRoutes, ownership }), before)
 })
 
+// ---------------------------------------------------------------------------
+// 0.12.1 host-catalog intersection (incident migrate-go 20261129-114103)
+// ---------------------------------------------------------------------------
+
+check('hostCatalogIds: official ids the host catalog lacks are filtered out of the desired write', () => {
+  const entries = [chatEntry('hy4'), chatEntry('beam-free')]
+  const result = plan(entries, { hostCatalogIds: ['hy4'] })
+  const chat = result.routes.find((r) => r.slot === 'chat')
+  assert.deepEqual(chat.models.map((m) => m.id), ['hy4'], 'beam-free is never written')
+  assert.ok(!result.desiredByRoute['opencode-go'].some((m) => m.id === 'beam-free'))
+  const info = result.report.find((e) => e.code === 'needs-host-catalog')
+  assert.ok(info !== undefined, 'needs-host-catalog info emitted')
+  assert.match(info.message, /beam-free/)
+  assert.match(info.message, /宿主内置目录|宿主升级/)
+})
+
+check('hostCatalogIds: absent option keeps the 0.12.0 full-listing behavior', () => {
+  const entries = [chatEntry('hy4'), chatEntry('beam-free')]
+  const result = plan(entries)
+  const chat = result.routes.find((r) => r.slot === 'chat')
+  assert.deepEqual(chat.models.map((m) => m.id).sort(), ['beam-free', 'hy4'])
+  assert.equal(codes(result).includes('needs-host-catalog'), false)
+})
+
+check('hostCatalogIds: kept user-owned host-unknown id warns kept-host-unknown', () => {
+  const entries = [chatEntry('hy4')]
+  const currentRoutes = { 'opencode-go': routeState([{ id: 'user-lag', name: 'user-lag' }]) }
+  const result = plan(entries, { hostCatalogIds: ['hy4'], currentRoutes })
+  assert.ok(codes(result).includes('kept-user-owned'))
+  const warn = result.report.find((e) => e.code === 'kept-host-unknown')
+  assert.ok(warn !== undefined, 'kept-host-unknown warn emitted')
+  assert.equal(warn.id, 'user-lag')
+  assert.equal(warn.level, 'warn')
+})
+
+check('H2: main-route conflict defers legacy cleanup (no unset planned)', () => {
+  const entries = [chatEntry('hy4'), msgEntry('legacy-msg')]
+  const fields = planGoRouteFields(entries)
+  const currentRoutes = {
+    'opencode-go': routeState([], { apiKeyEnv: 'USER_CHANGED_KEY' }),
+    'opencode-go-msg': routeState([{ id: 'legacy-msg', name: 'legacy-msg' }]),
+  }
+  const ownership = {
+    [goOwnershipKey('opencode-go-msg', 'keyfp')]: {
+      routeFields: fields,
+      managed: { 'legacy-msg': { hash: profileHash({ id: 'legacy-msg', name: 'legacy-msg' }) } },
+    },
+  }
+  const result = plan(entries, { currentRoutes, ownership })
+  assert.equal(result.conflicts.length, 1, 'main route conflict detected')
+  assert.equal(result.routes.some((r) => r.slot === 'msg' && r.unset), false,
+    'legacy route is NOT planned for unset while the main route conflicts')
+  const deferred = result.report.find((e) => e.code === 'legacy-cleanup-deferred')
+  assert.ok(deferred !== undefined, 'legacy-cleanup-deferred warn emitted')
+})
+
+check('M1: legacy route with modelOverrides is kept with user content (never unset)', () => {
+  const entries = [chatEntry('hy4'), msgEntry('legacy-msg')]
+  const fields = planGoRouteFields(entries)
+  const currentRoutes = {
+    'opencode-go-msg': routeState([{ id: 'legacy-msg', name: 'legacy-msg' }], { overrideIds: ['legacy-msg'] }),
+  }
+  const ownership = {
+    [goOwnershipKey('opencode-go-msg', 'keyfp')]: {
+      routeFields: fields,
+      managed: { 'legacy-msg': { hash: profileHash({ id: 'legacy-msg', name: 'legacy-msg' }) } },
+    },
+  }
+  const result = plan(entries, { currentRoutes, ownership })
+  const msg = result.routes.find((r) => r.slot === 'msg')
+  assert.equal(msg.unset, false, 'overrides block fully-managed unset (M1)')
+  const warn = result.report.find((e) => e.code === 'legacy-route-kept')
+  assert.ok(warn !== undefined)
+  assert.match(warn.message, /modelOverrides/)
+})
+
+check('M1: legacy route with pinned id, renamed apiKeyEnv, or custom fields is kept', () => {
+  const entries = [chatEntry('hy4'), msgEntry('legacy-msg')]
+  const fields = planGoRouteFields(entries)
+  const managedEntry = { routeFields: fields, managed: { 'legacy-msg': { hash: profileHash({ id: 'legacy-msg', name: 'legacy-msg' }) } } }
+  const shapes = [
+    { pinnedModels: ['legacy-msg'] },
+    { currentExtra: { apiKeyEnv: 'USER_RENAMED_KEY' } },
+    // unknownKeys is what sync's readRouteState derives for custom section
+    // fields (headers etc.) — the planner consumes the derived list.
+    { currentExtra: { headers: { 'x-custom': '1' }, unknownKeys: ['headers'] } },
+  ]
+  for (const shape of shapes) {
+    const currentRoutes = {
+      'opencode-go-msg': routeState([{ id: 'legacy-msg', name: 'legacy-msg' }], shape.currentExtra ?? {}),
+    }
+    const result = plan(entries, {
+      currentRoutes,
+      ownership: { [goOwnershipKey('opencode-go-msg', 'keyfp')]: structuredClone(managedEntry) },
+      pinnedModels: shape.pinnedModels ?? [],
+    })
+    const msg = result.routes.find((r) => r.slot === 'msg')
+    assert.equal(msg.unset, false, `shape ${JSON.stringify(Object.keys(shape))}: user content blocks unset`)
+    assert.ok(result.report.some((e) => e.code === 'legacy-route-kept'), `shape ${JSON.stringify(Object.keys(shape))}: kept warn emitted`)
+  }
+})
+
+check('M1: a clean fully-managed legacy route still unsets (regression guard)', () => {
+  const entries = [chatEntry('hy4'), msgEntry('legacy-msg')]
+  const fields = planGoRouteFields(entries)
+  const currentRoutes = {
+    'opencode-go-msg': routeState([{ id: 'legacy-msg', name: 'legacy-msg' }]),
+  }
+  const result = plan(entries, {
+    currentRoutes,
+    ownership: {
+      [goOwnershipKey('opencode-go-msg', 'keyfp')]: {
+        routeFields: fields,
+        managed: { 'legacy-msg': { hash: profileHash({ id: 'legacy-msg', name: 'legacy-msg' }) } },
+      },
+    },
+  })
+  const msg = result.routes.find((r) => r.slot === 'msg')
+  assert.equal(msg.unset, true, 'clean route still unsets')
+  assert.equal(codes(result).includes('legacy-route-kept'), false)
+})
+
+check('H3: legacy-fields-strip notice only fires for the builtin catalog provider route', () => {
+  const entries = [chatEntry('hy4')]
+  const currentRoutes = { 'opencode-go': routeState([], { api: 'openai-completions' }) }
+  const builtin = plan(entries, { currentRoutes })
+  assert.ok(codes(builtin).includes('legacy-fields-strip'), 'builtin route gets the strip notice')
+  const custom = plan(entries, { currentRoutes: { 'my-go-route': routeState([], { api: 'openai-completions' }) }, routes: { chat: 'my-go-route' } })
+  assert.equal(codes(custom).includes('legacy-fields-strip'), false, 'custom chat route name keeps its api field (it needs it to serve)')
+})
+
 console.log(`\n${passed} passed, ${failed} failed`)
 if (failed > 0) process.exitCode = 1

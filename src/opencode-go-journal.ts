@@ -304,8 +304,10 @@ export interface ReconcileDeps {
   keyFingerprint: string
   logger: Logger
   /** Same callback the writer uses after a healthy own-write: re-persist the
-   * migration record. Store/record only — never touches settings. */
-  onRecord?: (route: string, managedIds: string[]) => Promise<void> | void
+   * migration record. Store/record only — never touches settings. The third
+   * argument marks a whole-section unset (ledger key deleted) so the record
+   * update drops the route's appliedManagedIds key, mirroring the writer. */
+  onRecord?: (route: string, managedIds: string[], info?: { unset: boolean }) => Promise<void> | void
 }
 
 function rawModels(desc: SettingsDescriptor | undefined, route: string): SettingsModelProfile[] {
@@ -429,7 +431,7 @@ export async function reconcileJournals(deps: ReconcileDeps): Promise<ReconcileR
         await deps.ownershipStore.write(ledgerKey, journal.entry)
       }
       if (deps.onRecord !== undefined) {
-        await deps.onRecord(journal.route, [...journal.modelIds].sort())
+        await deps.onRecord(journal.route, [...journal.modelIds].sort(), { unset: journal.unset === true })
       }
       await deps.journalStore.delete(key)
       result.reconciled.push(journal.route)
