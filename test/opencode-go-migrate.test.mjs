@@ -560,6 +560,42 @@ await checkAsync('status: reports per-route state and write authority', async ()
   h2.dispose()
 })
 
+// agy final P2-② regression: a DEGENERATE historical record (the pre-M2 shape
+// 0.11.x could persist) carries the constant `sha256('{}')` identity with an
+// EMPTY appliedIdentityRoutes. The old local mirror in migrate.ts read it as
+// `applied`: `migrate status` claimed writeAuthority=go over an UNMIGRATED
+// legacy config and apply refused with nothing-to-apply — the user could not
+// migrate their way out. The shared guarded `migrationStateOf` must judge it
+// legacy-inline (fall-through), and apply must actually migrate.
+await checkAsync('P2-② (agy final): degenerate record (empty appliedIdentityRoutes) reads legacy-inline — apply migrates instead of nothing-to-apply', async () => {
+  const { fingerprintGoIdentity } = await import('../lib/opencode-go-migration.js')
+  const degenerate = { appliedIdentity: fingerprintGoIdentity(undefined, []), appliedIdentityRoutes: [] }
+  const h = createHarness({ initialRoutes: { 'opencode-go': LEGACY_CHAT }, initialRecord: degenerate })
+
+  const status = await h.invoke('migrate status')
+  assert.equal(status.kind, 'success')
+  assert.match(status.text, /state=legacy-inline/, 'degenerate record must NOT read as applied')
+  assert.ok(!status.text.includes('state=applied'), status.text)
+  assert.deepEqual(h.settings.mutations, [], 'status writes nothing')
+
+  const planText = (await h.invoke('migrate plan')).text
+  assert.ok(!planText.includes('— applied'), `plan state must not be applied:\n${planText.split('\n')[0]}`)
+  const plan = parsePlan(planText)
+  const applied = await h.invoke(`migrate apply --plan ${plan.planHash} --confirm ${plan.confirmCode} --ack-managed`)
+  assert.equal(applied.kind, 'success', applied.text)
+  assert.ok(!applied.text.includes('nothing-to-apply'), 'apply must migrate, not refuse')
+
+  // The repaired record carries a NON-empty identity route set (never the
+  // degenerate constant again), and the legacy route is actually migrated.
+  const record = h.migrationStore.record
+  assert.ok(Array.isArray(record.appliedIdentityRoutes) && record.appliedIdentityRoutes.length > 0,
+    'post-apply record has a real identity route set')
+  assert.notEqual(record.appliedIdentity, fingerprintGoIdentity(undefined, []), 'identity is not the degenerate constant')
+  assert.equal(h.settings.state.get('opencode-go').api, undefined, 'legacy api stripped — migration really ran')
+  assert.ok(h.settings.mutations.length >= 1, 'settings written')
+  h.dispose()
+})
+
 await checkAsync('references: session storage is report-only; opt-in rewrite touches only verified keys', async () => {
   const h = createHarness({ initialRoutes: { 'opencode-go': LEGACY_CHAT }, rewriteLog: [] })
   const planText = (await h.invoke('migrate plan --rewrite-refs=config')).text

@@ -263,6 +263,37 @@ check('P2-②: an EMPTY appliedIdentityRoutes never reads as applied (constant s
   assert.equal(migrationStateOf(sections, { appliedIdentity: 'different', appliedIdentityRoutes: ['opencode-go'] }), 'drifted')
 })
 
+check('P2-② (agy final): a degenerate record never raises fingerprintHealed (no self-heal write-back)', () => {
+  // The shape that used to fire the §14.7.4 heal (index.ts persists
+  // `expectedFingerprint` when the flag is set): the constant `sha256('{}')`
+  // identity trivially equals the recomputed identity over ANY config, and a
+  // stale appliedFingerprint makes the mismatch true — without the
+  // valid-identity gate, status would "heal" garbage onto the record.
+  const degenerate = {
+    appliedIdentity: fingerprintGoIdentity(undefined, []),
+    appliedIdentityRoutes: [],
+    appliedFingerprint: 'stale-from-crashed-fingerprint-write',
+  }
+  const healed = migrationStatusOf(
+    desc({ 'opencode-go': { api: 'openai-completions', models: [{ id: 'legacy' }] } }),
+    degenerate,
+  )
+  assert.equal(healed.fingerprintHealed, false, 'degenerate identity must not trigger the self-heal write-back')
+  assert.notEqual(healed.state, 'applied', 'and the state detector agrees it is not applied')
+  // The LEGIT heal path is untouched: a real record (non-empty route set,
+  // identity matches, full fingerprint stale) still reports fingerprintHealed.
+  const sections = { 'opencode-go': { apiKeyEnv: 'K' } }
+  const realIdentity = fingerprintGoIdentity(sections, ['opencode-go'])
+  const staleFingerprint = appliedFingerprintOf(realIdentity, {}) + 'stale'
+  const legit = migrationStatusOf(
+    desc({ 'opencode-go': { apiKeyEnv: 'K' } }),
+    { appliedIdentity: realIdentity, appliedIdentityRoutes: ['opencode-go'], appliedFingerprint: staleFingerprint },
+    undefined, {},
+  )
+  assert.equal(legit.state, 'applied')
+  assert.equal(legit.fingerprintHealed, true, 'real stale-fingerprint records still self-heal')
+})
+
 await checkAsync('P2-③: readRaw throw → read() swallows to undefined, readStrict() rethrows (H4 write path)', async () => {
   const boom = new Error('models-store.json unreadable (seam)')
   const store = createFileMigrationStateStore({

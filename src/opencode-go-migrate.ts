@@ -40,6 +40,7 @@ import {
   appliedFingerprintOf,
   fingerprintGoIdentity,
   fingerprintSection,
+  migrationStateOf,
   readGoProviderSections,
   routeWriter,
   unclaimedRecordState,
@@ -442,7 +443,7 @@ export function buildMigrationPlan(input: BuildPlanInput): MigrationPlan {
   const routeIds = Object.values(routes)
   const sections = readGoProviderSections(input.descriptor, routeIds)
   const prior = input.record
-  const state = migrationStateForPlan(sections, prior, routes.chat)
+  const state = migrationStateOf(sections, prior, routes.chat)
   const stateByRoute = detectRouteStates(sections, prior, routeIds, state)
   // Fail-closed capability gate (§14.2): when the executor cannot guarantee the
   // action table, adopt is reported as disabled and plan rows stay conservative.
@@ -819,28 +820,15 @@ function describeId(kind: MigrationIdKind, adopt: boolean): string {
   }
 }
 
-/** Local state detection mirroring `migrationStateOf` (kept here to stay import-light). */
-function migrationStateForPlan(
-  sections: Record<string, unknown> | undefined,
-  record: MigrationRecord | undefined,
-  chatRoute: string,
-): MigrationState {
-  if (sections === undefined || Object.keys(sections).length === 0) return 'absent'
-  const fingerprint = fingerprintSection(sections)
-  if (record?.appliedIdentity !== undefined) {
-    return fingerprintGoIdentity(sections, record.appliedIdentityRoutes) === record.appliedIdentity ? 'applied' : 'drifted'
-  }
-  if (record?.appliedFingerprint !== undefined && fingerprint === record.appliedFingerprint) return 'applied'
-  if (record !== undefined && (record.appliedFingerprint !== undefined || record.legacyFingerprint !== undefined)) {
-    if (record.legacyFingerprint !== undefined && fingerprint === record.legacyFingerprint) {
-      const chat = sections[chatRoute]
-      return isRecord(chat) && Array.isArray(chat.models) ? 'legacy-inline' : 'legacy-inherit'
-    }
-    return 'drifted'
-  }
-  const chat = sections[chatRoute]
-  return isRecord(chat) && Array.isArray(chat.models) ? 'legacy-inline' : 'legacy-inherit'
-}
+// agy final P2-②: the old local mirror `migrationStateForPlan` (a hand-rolled
+// copy of `migrationStateOf` "kept to stay import-light" — moot, this module
+// already imports from opencode-go-migration.ts) MISSED the empty
+// `appliedIdentityRoutes` guard, so a degenerate historical record
+// (`{appliedIdentity: sha256('{}'), appliedIdentityRoutes: []}`) read as
+// `applied` in plan/status: `migrate status` claimed writeAuthority=go and
+// apply refused with nothing-to-apply, blocking the very migrate that would
+// repair it. Deleted — there is now exactly ONE state detector, the guarded
+// `migrationStateOf`.
 
 // ---------------------------------------------------------------------------
 // Human-readable reports (V16 / V19)
@@ -1079,10 +1067,12 @@ function routeOps(
   // Catalog-reuse: strip legacy `api`/`baseURL` so the host reuses pi-ai's
   // builtin catalog provider for this route. Only the BUILTIN catalog
   // provider id ('opencode-go') reuses the catalog — a custom chat route
-  // name keeps its api/baseURL. P2-①: empty-string values are broken in BOTH
-  // modes (the host rejects `api: ""` outright, whatever the route), so the
-  // empty-string unset is deliberately OUTSIDE the managed-mode branch.
-  const stripCatalogReuse = route === 'opencode-go'
+  // name keeps its api/baseURL. agy final P2-② #3: the non-empty strip is
+  // MANAGED-mode only (preserve touches models verbatim, H3 — a preserved
+  // route needs its own api/baseURL to stay servable). P2-①: empty-string
+  // values are broken in BOTH modes (the host rejects `api: ""` outright,
+  // whatever the route), so the empty-string unset stays OUTSIDE this gate.
+  const stripCatalogReuse = mode === 'managed' && route === HOST_CATALOG_PROVIDER
   for (const field of GO_LEGACY_ROUTE_FIELDS) {
     const value = data?.[field]
     if (value === undefined) continue
@@ -1882,7 +1872,7 @@ export async function migrationStatusReport(
   const record = await readRecord(deps)
   const routeIds = Object.values({ ...GO_SLOT_ROUTES, ...deps.routes })
   const sections = readGoProviderSections(details, routeIds)
-  const sectionState = migrationStateForPlan(sections, record, routeIds[0])
+  const sectionState = migrationStateOf(sections, record, routeIds[0])
   // D6: the store hides unreadable records from read() (B1). Ask it separately
   // for provenance so status can name the two unclaimable cases WITHOUT
   // changing the gate: both keep write authority `none`, claim nothing, and

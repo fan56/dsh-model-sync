@@ -479,7 +479,16 @@ export function migrationStatusOf(
     appliedFingerprint: record?.appliedFingerprint,
     legacyFingerprint: record?.legacyFingerprint,
     applying: record?.applying === true,
+    // P2-② (agy final): a degenerate record (`appliedIdentityRoutes: []`,
+    // constant `sha256('{}')` identity) constant-matches ANY config, so the
+    // raw identity equality below is trivially true — gating `fingerprintHealed`
+    // on the same valid-identity condition `migrationStateOf` uses keeps the
+    // §14.7.4 self-heal write-back (index.ts persists `expectedFingerprint`
+    // when this flag fires) away from records no state detector reads as
+    // applied. `undefined` routes stay valid (pre-identity-list records fall
+    // back to the routes present in settings).
     fingerprintHealed: record?.appliedIdentity !== undefined
+      && (record.appliedIdentityRoutes === undefined || record.appliedIdentityRoutes.length > 0)
       && identity === record.appliedIdentity
       && record.appliedFingerprint !== expectedFingerprint,
     expectedFingerprint,
