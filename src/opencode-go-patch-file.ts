@@ -110,6 +110,7 @@ export type PatchParseResult =
   | { ok: false; reason: string }
 
 const LLM_PI_AI_ENTRY_ID = 'llm-pi-ai'
+const AGENT_DEFAULT_MODEL_ENTRY_ID = 'agent-default-model'
 
 /** The KEY regex every block-map row must match (keys are simple identifiers in practice). */
 const KEY_ENTRY = /^(\S[^:]*?):(?:[ \t]+(.*))?$/
@@ -819,7 +820,7 @@ function containsOpaque(value: unknown): boolean {
   return false
 }
 
-function findLlmPiAiEntry(root: PatchNode): (PatchNode & { kind: 'map' }) | { refusal: string } {
+function findEntryById(root: PatchNode, targetId: string): (PatchNode & { kind: 'map' }) | { refusal: string } {
   if (root.kind !== 'seq') return { refusal: 'profile patch must be a YAML sequence of entries' }
   // The host edits the LAST non-insert row carrying the entry id.
   for (let i = root.items.length - 1; i >= 0; i--) {
@@ -827,9 +828,93 @@ function findLlmPiAiEntry(root: PatchNode): (PatchNode & { kind: 'map' }) | { re
     if (node.kind !== 'map') continue
     if (node.entries.some((entry) => entry.key === 'insert')) continue
     const idEntry = [...node.entries].reverse().find((entry) => entry.key === 'id')
-    if (idEntry !== undefined && idEntry.value.kind === 'scalar' && idEntry.value.value === LLM_PI_AI_ENTRY_ID) return node
+    if (idEntry !== undefined && idEntry.value.kind === 'scalar' && idEntry.value.value === targetId) return node
   }
-  return { refusal: `no "${LLM_PI_AI_ENTRY_ID}" entry found in the profile patch` }
+  return { refusal: `no "${targetId}" entry found in the profile patch` }
+}
+
+interface EntryConfigLocation {
+  configNode: PatchNode & { kind: 'map' }
+  configLine: number
+  before: Record<string, unknown>
+}
+
+function locateEntryConfig(root: PatchNode, targetId: string): EntryConfigLocation | { refusal: string } {
+  const entry = findEntryById(root, targetId)
+  if ('refusal' in entry) return { refusal: entry.refusal }
+  const configEntry = [...entry.entries].reverse().find((item) => item.key === 'config')
+  if (configEntry === undefined || configEntry.value.kind !== 'map') {
+    return { refusal: `the ${targetId} entry has no config mapping` }
+  }
+  const plain = plainView(configEntry.value)
+  if (containsOpaque(plain)) {
+    return { refusal: `the ${targetId} config tree contains opaque values (tags / block scalars); refusing to edit` }
+  }
+  if (typeof plain !== 'object' || plain === null || Array.isArray(plain)) {
+    return { refusal: `the ${targetId} config section is not a mapping` }
+  }
+  return { configNode: configEntry.value, configLine: configEntry.startLine, before: plain as Record<string, unknown> }
+}
+
+/**
+ * Scan all entries other than `llm-pi-ai` and `agent-default-model` for
+ * string values referencing `<providerPrefix>/...` (advisory warning only).
+ */
+export interface PatchReferenceHit {
+  entryId: string
+  path: string
+  value: string
+}
+
+export function scanPatchReferences(text: string, providerPrefix: string): PatchReferenceHit[] {
+  const parsed = parsePatchDocument(text)
+  if (!parsed.ok || parsed.root.kind !== 'seq') return []
+  const prefix = `${providerPrefix}/`
+  const hits: PatchReferenceHit[] = []
+  const seen = new Set<string>()
+  const walk = (node: PatchNode, entryId: string, path: string): void => {
+    switch (node.kind) {
+      case 'scalar': {
+        if (typeof node.value === 'string' && node.value.startsWith(prefix)) {
+          const key = `${entryId}\0${path}\0${node.value}`
+          if (!seen.has(key)) {
+            seen.add(key)
+            hits.push({ entryId, path, value: node.value })
+          }
+        }
+        break
+      }
+      case 'map':
+        for (const entry of node.entries) {
+          walk(entry.value, entryId, path ? `${path}.${entry.key}` : entry.key)
+        }
+        break
+      case 'seq':
+        node.items.forEach((item, index) => {
+          walk(item.node, entryId, `${path}[${index}]`)
+        })
+        break
+      case 'opaque':
+        break
+    }
+  }
+  const visitEntry = (node: PatchNode): void => {
+    if (node.kind !== 'map') return
+    const insertEntry = node.entries.find((e) => e.key === 'insert')
+    if (insertEntry !== undefined && insertEntry.value.kind === 'seq') {
+      for (const child of insertEntry.value.items) visitEntry(child.node)
+      return
+    }
+    const idEntry = [...node.entries].reverse().find((e) => e.key === 'id')
+    const entryId = idEntry !== undefined && idEntry.value.kind === 'scalar' && typeof idEntry.value.value === 'string'
+      ? idEntry.value.value
+      : '(unknown)'
+    if (entryId === LLM_PI_AI_ENTRY_ID || entryId === AGENT_DEFAULT_MODEL_ENTRY_ID) return
+    const configEntry = [...node.entries].reverse().find((e) => e.key === 'config')
+    if (configEntry !== undefined) walk(configEntry.value, entryId, 'config')
+  }
+  for (const item of parsed.root.items) visitEntry(item.node)
+  return hits
 }
 
 interface ProvidersLocation {
@@ -843,7 +928,7 @@ interface ProvidersLocation {
  * refusal reason. Shared by the op applier and the descriptor builder.
  */
 function locateProviders(root: PatchNode): ProvidersLocation | { refusal: string } {
-  const entry = findLlmPiAiEntry(root)
+  const entry = findEntryById(root, LLM_PI_AI_ENTRY_ID)
   if ('refusal' in entry) return { refusal: entry.refusal }
   const configEntry = [...entry.entries].reverse().find((item) => item.key === 'config')
   if (configEntry === undefined || configEntry.value.kind !== 'map') {
@@ -973,7 +1058,14 @@ function simulateOneOp(before: unknown, op: SettingsMutationOp): { ok: true; res
   const route = op.path[1]!
   if (op.path.length === 2) {
     if (op.op === 'unset') { delete root[route]; return { ok: true, result: root } }
-    return { ok: false, reason: 'whole-provider set ops are not supported' }
+    if (op.op === 'set') {
+      if (op.value === null || typeof op.value !== 'object' || Array.isArray(op.value)) {
+        return { ok: false, reason: `whole-provider set for ${route} requires an object value` }
+      }
+      root[route] = structuredClone(op.value)
+      return { ok: true, result: root }
+    }
+    return { ok: false, reason: 'unsupported op on provider route' }
   }
   const field = op.path[2]!
   if (op.op === 'unset') {
@@ -987,6 +1079,17 @@ function simulateOneOp(before: unknown, op: SettingsMutationOp): { ok: true; res
     return { ok: false, reason: `provider ${route} is not a mapping; refusing to edit` }
   }
   ;(bucket as Record<string, unknown>)[field] = structuredClone(op.value)
+  return { ok: true, result: root }
+}
+
+function simulateConfigOp(before: unknown, op: SettingsMutationOp): { ok: true; result: Record<string, unknown> } | { ok: false; reason: string } {
+  if (op.path.length !== 1) {
+    return { ok: false, reason: `unsupported config mutation path '${op.path.join('.')}'` }
+  }
+  const root = plainTreeOf(before)
+  const key = op.path[0]!
+  if (op.op === 'unset') delete root[key]
+  else root[key] = structuredClone(op.value)
   return { ok: true, result: root }
 }
 
@@ -1041,6 +1144,17 @@ export function applyPatchOps(text: string, ops: readonly SettingsMutationOp[]):
         splice = { start: entry.startLine, end: entry.endLine, lines: [] }
       } else if (entry !== undefined) {
         return { ok: false, reason: `provider ${route} exists but is not a mapping` }
+      }
+    } else if (op.path.length === 2 && op.op === 'set') {
+      const route = op.path[1]!
+      const entry = [...providersNode.entries].reverse().find((item) => item.key === route)
+      if (entry !== undefined) {
+        splice = { start: entry.startLine, end: entry.endLine, lines: renderEntryLines(route, op.value, providersNode.indent) }
+      } else {
+        const boundary = providersNode.entries.length === 0
+          ? providersLine + 1
+          : providersNode.entries[providersNode.entries.length - 1]!.endLine + 1
+        splice = { start: boundary, end: boundary - 1, lines: renderEntryLines(route, op.value, providersNode.indent) }
       }
     } else {
       const route = op.path[1]!
@@ -1137,6 +1251,46 @@ const SETTINGS_CONFLICT = 'SETTINGS_CONFLICT'
  * `mutate()` computes the candidate text in memory, validates it op by op,
  * then writes atomically through the injected io.
  */
+export function applyEntryConfigOps(text: string, targetId: string, ops: readonly SettingsMutationOp[]): PatchOpResult {
+  let current = text
+  for (const op of ops) {
+    const parsed = parsePatchDocument(current)
+    if (!parsed.ok) return { ok: false, reason: `patch parse failed: ${parsed.reason}` }
+    const located = locateEntryConfig(parsed.root, targetId)
+    if ('refusal' in located) return { ok: false, reason: located.refusal }
+    const simulated = simulateConfigOp(located.before, op)
+    if (!simulated.ok) return { ok: false, reason: simulated.reason }
+    const { configNode, configLine } = located
+    const key = op.path[0]!
+    const existing = [...configNode.entries].reverse().find((item) => item.key === key)
+    let splice: Splice | undefined
+    if (op.op === 'unset') {
+      if (existing !== undefined) splice = { start: existing.startLine, end: existing.endLine, lines: [] }
+    } else if (existing !== undefined) {
+      splice = { start: existing.startLine, end: existing.endLine, lines: renderEntryLines(key, op.value, configNode.indent) }
+    } else {
+      const boundary = configNode.entries.length === 0
+        ? configLine + 1
+        : configNode.entries[configNode.entries.length - 1]!.endLine + 1
+      splice = { start: boundary, end: boundary - 1, lines: renderEntryLines(key, op.value, configNode.indent) }
+    }
+    if (splice === undefined) {
+      if (!deepEqual(simulated.result, located.before)) return { ok: false, reason: 'no-op op changed simulated config; refusing' }
+      continue
+    }
+    const candidate = spliceLines(current, splice.start, splice.end, splice.lines)
+    const reparsed = parsePatchDocument(candidate)
+    if (!reparsed.ok) return { ok: false, reason: `edited patch failed to re-parse: ${reparsed.reason}` }
+    const after = locateEntryConfig(reparsed.root, targetId)
+    if ('refusal' in after) return { ok: false, reason: `edited patch unusable: ${after.refusal}` }
+    if (!deepEqual(after.before, simulated.result)) {
+      return { ok: false, reason: 'edited patch does not match the simulated config result; refusing to write' }
+    }
+    current = candidate
+  }
+  return { ok: true, next: current }
+}
+
 export function createFilePatchSettingsService(io: PatchFileIo): SettingsService {
   return {
     describe(): SettingsDescriptor[] {
@@ -1149,17 +1303,29 @@ export function createFilePatchSettingsService(io: PatchFileIo): SettingsService
       if (text === undefined || text === '') return []
       const parsed = parsePatchDocument(text)
       if (!parsed.ok) return []
+      const rev = revisionOf(text)
+      const descriptors: SettingsDescriptor[] = []
       const providers = patchLlmPiAiProviders(parsed.root)
-      if (!providers.ok) return []
-      return [{ ns: LLM_PI_AI_ENTRY_ID, revision: revisionOf(text), user: { providers: providers.providers } }]
+      if (providers.ok) {
+        descriptors.push({ ns: LLM_PI_AI_ENTRY_ID, revision: rev, user: { providers: providers.providers } })
+      }
+      const defaultModel = locateEntryConfig(parsed.root, AGENT_DEFAULT_MODEL_ENTRY_ID)
+      if (!('refusal' in defaultModel)) {
+        descriptors.push({ ns: AGENT_DEFAULT_MODEL_ENTRY_ID, revision: rev, user: defaultModel.before })
+      }
+      return descriptors
     },
     async mutate(ns: string, ops: SettingsMutationOp[], expectedRevision?: number): Promise<void> {
-      if (ns !== LLM_PI_AI_ENTRY_ID) throw new Error(`file patch adapter only mutates ${LLM_PI_AI_ENTRY_ID}`)
+      if (ns !== LLM_PI_AI_ENTRY_ID && ns !== AGENT_DEFAULT_MODEL_ENTRY_ID) {
+        throw new Error(`file patch adapter only mutates ${LLM_PI_AI_ENTRY_ID} or ${AGENT_DEFAULT_MODEL_ENTRY_ID}`)
+      }
       const text = io.readText() ?? ''
       if (expectedRevision !== undefined && expectedRevision !== revisionOf(text)) {
         throw Object.assign(new Error('patch file changed since describe'), { code: SETTINGS_CONFLICT })
       }
-      const applied = applyPatchOps(text, ops)
+      const applied = ns === LLM_PI_AI_ENTRY_ID
+        ? applyPatchOps(text, ops)
+        : applyEntryConfigOps(text, AGENT_DEFAULT_MODEL_ENTRY_ID, ops)
       if (!applied.ok) throw new Error(applied.reason)
       if (applied.next === text) return
       await io.writeAtomic(applied.next)

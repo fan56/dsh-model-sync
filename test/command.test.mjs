@@ -170,7 +170,8 @@ check('model-sync declares an input hint so GUI clients can pass subcommands', (
   assert.equal(typeof definition.input.hint, 'string', 'hint is a string')
   assert.ok(definition.input.hint.trim().length > 0, 'hint is non-empty')
   assert.ok(definition.input.hint.includes('migrate'), `hint mentions migrate, got: ${definition.input.hint}`)
-  assert.ok(definition.input.hint.includes('migrate-go'), `hint mentions migrate-go, got: ${definition.input.hint}`)
+  assert.ok(definition.input.hint.includes('rollback'), `hint mentions rollback, got: ${definition.input.hint}`)
+  assert.ok(definition.input.hint.includes('go'), `hint mentions go, got: ${definition.input.hint}`)
   assert.notEqual(definition.input.attachments, true,
     'attachments are not declared (absent/false = the host rejects attachments, as intended)')
   // Out of scope: the read-only diagnostic keeps its bare-only behavior.
@@ -238,7 +239,7 @@ await checkAsync('bare /model-sync (empty rawInput) still runs syncNow after dec
   disposeAll(state)
 })
 
-await checkAsync('handler notes the ignored argument when rawInput is non-empty', async () => {
+await checkAsync('unsupported provider returns explicit unsupported error for sync and migrate', async () => {
   const { ctx, state, config } = createFakeContext({
     services: {
       llm: {
@@ -249,11 +250,15 @@ await checkAsync('handler notes the ignored argument when rawInput is non-empty'
     },
   })
   apply(ctx, config)
-  const result = await state.definitions[0].handler(fakeInvocation(' route-a '))
-  assert.equal(result.kind, 'success')
-  assert.ok(result.text.includes('managedRoutes'), 'note names managedRoutes')
-  assert.ok(result.text.includes('ignored'), 'note says the argument is ignored')
-  assert.ok(result.text.includes('route-a'), 'the syncNow report still follows the note')
+  const resSync = await state.definitions[0].handler(fakeInvocation('zai-coding-cn'))
+  assert.equal(resSync.kind, 'error')
+  assert.match(resSync.text, /zai-coding-cn/)
+  assert.match(resSync.text, /not supported/i)
+
+  const resMigrate = await state.definitions[0].handler(fakeInvocation('migrate minimax-cn'))
+  assert.equal(resMigrate.kind, 'error')
+  assert.match(resMigrate.text, /minimax-cn/)
+  assert.match(resMigrate.text, /not supported/i)
   disposeAll(state)
 })
 

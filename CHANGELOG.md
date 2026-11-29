@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-11-29
+
+### Changed (Breaking)
+
+- **Detach Official Sync vendors into per-protocol Managed Custom Providers (OpenCode Go first).** Reverses `v0.12.0`/`v0.12.1`'s `pi-ai` built-in catalog reuse and host catalog intersection, which dropped newly launched official models due to host Catalog Lag.
+  - **Upstream Provider Adapter (`src/official-adapter.ts`, `src/opencode-go-adapter.ts`):** Supported providers fetch directly from the vendor's official models API as the 100% source of truth (no host catalog filtering) and map into non-empty per-protocol Managed Custom Providers (`opencode-go-chat`, `opencode-go-msg`, `opencode-go-resp`, `opencode-go-google`), deduplicated by `recommended_api`, with `/v1` stripped on `anthropic-messages` `baseURL` and strictly whitelisted optional `compat` hints.
+  - **Adaptive `x-opencode-session` compatibility:** `officialSync.opencode-go.sessionHeader` (`'auto' | 'static' | 'none'`, default `'auto'`) inspects the running host process's `@earendil-works/pi-ai` (`getOpenCodeSessionHeaders`). Newer hosts (`pi-ai >= 1.6.0`) omit static headers and use native per-session routing; older hosts (such as Desktop `0.2.2-rc.5` `app.asar`) receive static `headers: { "x-opencode-session": "dsh-opencode-go" }` to prevent HTTP 400.
+  - **Simplified Migration & Rollback (`src/official-migrate.ts`, `src/official-store.ts`):** Requires an existing Builtin Provider (`providers.opencode-go`) in the profile (blank profiles cannot initialize via `migrate`). Extracts `apiKeyEnv`, previews changes behind a single confirmation (`userQuestions`, or `--confirm` non-interactively), creates backups (`cordis.patch.yml.bak.*` & `models-store.json.bak.*`), writes the new Custom Providers, deletes `providers.opencode-go`, rewrites `agent-default-model` when pointing at `opencode-go`, and warns on remaining references in other entries. Rollback (`/model-sync rollback go`) reverts everything cleanly. Retires the triple-token consent gate (`migrate plan|apply`), `adopt go`, per-model ownership ledger, 2-round deletion delay, drift gate, write-ahead journal, and `opencode.zen` placeholders.
+  - **Command surface & explicit unsupported errors:** `/model-sync` (bare) keeps syncing `pi.dev` Builtin Providers while skipping migrated providers; `/model-sync <provider>` (e.g. `go`) runs manual Official Sync; `/model-sync migrate <provider>` (`--all-profiles`, `--confirm`, alias `migrate-go`) migrates; `/model-sync rollback <provider>` reverts; `/model-sync status [provider]` (and `/opencode-status`) reports status read-only. Unsupported providers return an explicit unsupported error on `<provider>` / `migrate` / `rollback`.
+  - **Auto-sync scheduler (`src/official-scheduler.ts`):** Automatically arms after migration at `officialSync.opencode-go.intervalMinutes` (default `60` minutes; `0` = manual only), pauses automatic retries on `401`/`403` until credential update or manual sync, and stays silent on auto `no-change` rounds.
+
 ## [0.12.1] - 2026-11-29
 
 ### Fixed
