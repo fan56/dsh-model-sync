@@ -163,8 +163,12 @@ test('userQuestions cancel performs zero config writes while preserving backup s
       fetchImpl: async () => ({ status: 200, json: async () => fixture }),
       resolveAsk: () => ({
         async ask(req) {
+          assert.equal(typeof req.questions[0].id, 'string')
+          assert.ok(req.questions[0].id.length > 0)
+          assert.equal('agent' in req, false, 'omits undefined agent key')
+          assert.equal('signal' in req, false, 'omits undefined signal key')
           asked = req.questions[0].question
-          return { answers: [{ answers: ['取消'] }] }
+          return { answers: [{ id: req.questions[0].id, selected: ['取消'] }] }
         },
       }),
     })
@@ -202,7 +206,11 @@ test('migrate deletes builtin opencode-go, creates custom providers, rewrites de
       loadPiAiCompatHints: () => ({}),
       fetchImpl: async () => ({ status: 200, json: async () => fixture }),
       resolveAsk: () => ({
-        async ask() { return { answers: [{ answers: ['执行迁移'] }] } },
+        async ask(req) {
+          assert.equal(typeof req.questions[0].id, 'string')
+          assert.ok(req.questions[0].id.length > 0)
+          return { answers: [{ id: req.questions[0].id, selected: ['执行迁移'] }] }
+        },
       }),
       onCurrentProfileMigrated: () => { migratedCallback += 1 },
       onCurrentProfileRolledBack: () => { rolledBackCallback += 1 },
@@ -332,6 +340,40 @@ test('--all-profiles migrates desktop and tui while skipping blank profile', asy
     assert.equal(status.kind, 'success')
     assert.match(status.text, /migration: migrated/)
     assert.match(status.text, /custom opencode-go-chat: active/)
+  } finally {
+    resetModelsStoreCache()
+    rmSync(ws.root, { recursive: true, force: true })
+  }
+})
+
+test('ambiguous userQuestions answer (both labels selected) cancels with zero writes', async () => {
+  const ws = setupScratchWorkspace()
+  try {
+    const patchPath = join(ws.desktopDir, 'cordis.patch.yml')
+    const beforePatch = readFileSync(patchPath, 'utf8')
+    const settings = createFilePatchSettingsService(createDefaultPatchIo(patchPath))
+    const res = await runOfficialMigrate({
+      adapter: opencodeGoAdapter,
+      config: baseConfig,
+      home: ws.home,
+      modelsStorePath: ws.storePath,
+      profilesDir: ws.profilesDir,
+      currentProfile: { key: 'desktop', dir: ws.desktopDir },
+      currentSettings: settings,
+      credentialCtx: makeCredCtx(),
+      logger: noopLogger,
+      detectHostSessionHeader: () => true,
+      loadPiAiCompatHints: () => ({}),
+      fetchImpl: async () => ({ status: 200, json: async () => fixture }),
+      resolveAsk: () => ({
+        async ask(req) {
+          return { answers: [{ id: req.questions[0].id, selected: ['执行迁移', '取消'] }] }
+        },
+      }),
+    })
+    assert.equal(res.kind, 'error')
+    assert.match(res.text, /ambiguous/i)
+    assert.equal(readFileSync(patchPath, 'utf8'), beforePatch)
   } finally {
     resetModelsStoreCache()
     rmSync(ws.root, { recursive: true, force: true })

@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.1] - 2026-11-29
+
+### Fixed
+
+- **Fix `ctx.userQuestions.ask()` wire contract on `/model-sync migrate` and `/model-sync rollback` (`Remote event listener result is not lossless JSON data`).** `askSingleConfirmation` in `src/official-migrate.ts` now supplies the required non-empty `question.id` string (`official-migrate-confirm` / `official-rollback-confirm`), omits `undefined` optional request keys (`agent`/`signal`), reads `answer.selected` (matched by `question.id`) instead of `answers[0].answers`, and treats ambiguous or aborted answers as cancel with zero writes.
+
 ## [0.13.0] - 2026-11-29
 
 ### Changed (Breaking)
