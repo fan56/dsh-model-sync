@@ -1118,3 +1118,164 @@ export async function runInteractiveMigratePrompt(
     declinedAdapterIds,
   }
 }
+
+const PICKER_QUESTION_ID = 'official-migrate-picker'
+
+export interface InteractiveMigratePickerOptions {
+  adapters: readonly UpstreamProviderAdapter[]
+  depsFor: (adapter: UpstreamProviderAdapter) => OfficialMigrateDeps
+  allProfiles?: boolean
+  ask: AskServiceShape | undefined
+  agent?: unknown
+  signal?: AbortSignal
+}
+
+/**
+ * Interactive picker for bare `/model-sync migrate` (with no `<provider>` arg):
+ * discovers all configured, unmigrated Official Sync Builtin Providers
+ * (ignoring any prior bare-sync decline), opens a `multiSelect` checklist via
+ * `userQuestions`, and migrates the checked providers without asking a second
+ * confirmation.
+ */
+export async function runInteractiveMigratePicker(
+  options: InteractiveMigratePickerOptions,
+): Promise<MigrateCommandResult> {
+  if (options.ask === undefined) {
+    const supported = options.adapters.map((a) => `${a.id} / ${a.aliases[0] ?? a.id}`).join(', ')
+    return {
+      kind: 'error',
+      text: `usage: /model-sync migrate <provider> [--all-profiles] [--confirm] (supported: ${supported})`,
+    }
+  }
+
+  const allProfiles = options.allProfiles === true
+  const eligible: Array<{
+    adapter: UpstreamProviderAdapter
+    deps: OfficialMigrateDeps
+    profileKeys: string[]
+  }> = []
+  const alreadyMigrated: string[] = []
+
+  for (const adapter of options.adapters) {
+    const deps = options.depsFor(adapter)
+    if (allProfiles) {
+      const targetsRes = await resolveTargetProfiles(deps, true)
+      if (targetsRes.ok && targetsRes.targets.length > 0) {
+        eligible.push({
+          adapter,
+          deps,
+          profileKeys: targetsRes.targets.map((t) => t.profileKey),
+        })
+      }
+      continue
+    }
+
+    const currentKey = deps.currentProfile.key
+    if (currentKey === undefined) {
+      return {
+        kind: 'error',
+        text: 'Cannot resolve current dsh profile identity. Launch inside a dsh profile before migrating.',
+      }
+    }
+    const existing = await storeForProfile(deps, currentKey).read().catch(() => undefined)
+    if (existing !== undefined) {
+      alreadyMigrated.push(adapter.id)
+      continue
+    }
+    const llmDesc = deps.currentSettings?.describe().find((d) => d.ns === 'llm-pi-ai')
+    const providers = (llmDesc?.user?.providers as Record<string, unknown> | undefined) ?? {}
+    const rawBuiltin = providers[adapter.builtinProviderId]
+    if (rawBuiltin !== undefined && rawBuiltin !== null && typeof rawBuiltin === 'object' && !Array.isArray(rawBuiltin)) {
+      eligible.push({
+        adapter,
+        deps,
+        profileKeys: [currentKey],
+      })
+    }
+  }
+
+  if (eligible.length === 0) {
+    const supportedIds = options.adapters.map((a) => a.builtinProviderId).join(', ')
+    const migratedNote = alreadyMigrated.length > 0
+      ? ` Already migrated: ${alreadyMigrated.join(', ')}.`
+      : ''
+    const scope = allProfiles ? 'across your profiles' : 'in the current profile'
+    return {
+      kind: 'error',
+      text: `No unmigrated supported Builtin Providers found ${scope} (supported: ${supportedIds}).${migratedNote}`,
+    }
+  }
+
+  const isAborted = (): boolean => options.signal?.aborted === true
+  const askContext: Record<string, unknown> = {
+    ...(options.agent === undefined ? {} : { agent: options.agent }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  }
+
+  let response
+  try {
+    response = await options.ask.ask({
+      questions: [{
+        id: PICKER_QUESTION_ID,
+        question: '请选择需要迁移为独立 Custom Provider 的项（将自动备份配置、删除原 Builtin Provider 并开启自动更新）：',
+        header: '选择要迁移的 Provider',
+        options: eligible.map(({ adapter, deps, profileKeys }) => {
+          const routes = Object.values(deps.config.routes).join(', ')
+          const scopeNote = allProfiles ? ` (${profileKeys.length} profile(s): ${profileKeys.join(', ')})` : ''
+          return {
+            label: adapter.id,
+            description: `${adapter.displayName} → ${routes}${scopeNote}`,
+          }
+        }),
+        multiSelect: true,
+      }],
+      ...askContext,
+    })
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return {
+      kind: 'error',
+      text: /cancel|abort/i.test(msg)
+        ? 'Cancelled by user; no settings were changed.'
+        : `Migration selection failed (${msg}); no settings were changed.`,
+    }
+  }
+
+  if (isAborted()) {
+    return { kind: 'error', text: 'Cancelled (signal aborted); no settings were changed.' }
+  }
+
+  const answer = (response?.answers ?? []).find((item) => item.id === PICKER_QUESTION_ID)
+  const selectedIds = answer?.selected ?? []
+  const chosen = eligible.filter((item) => selectedIds.includes(item.adapter.id))
+
+  if (chosen.length === 0) {
+    return { kind: 'error', text: 'Cancelled by user (no providers selected); no settings were changed.' }
+  }
+
+  const lines: string[] = []
+  let anySuccess = false
+  let anyError = false
+  for (const item of chosen) {
+    try {
+      const res = await runOfficialMigrate(item.deps, {
+        allProfiles,
+        skipConfirm: true,
+        agent: options.agent,
+        signal: options.signal,
+      })
+      lines.push(res.text)
+      if (res.kind === 'success') anySuccess = true
+      else anyError = true
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      lines.push(`migrate ${item.adapter.id} failed: ${msg}`)
+      anyError = true
+    }
+  }
+
+  return {
+    kind: anySuccess || !anyError ? 'success' : 'error',
+    text: lines.join('\n'),
+  }
+}

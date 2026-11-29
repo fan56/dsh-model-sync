@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-11-29
+
+### Added
+
+- **Interactive Provider Picker on bare `/model-sync migrate`.** Running `/model-sync migrate` (or `/model-sync migrate --all-profiles`) without naming a `<provider>` now discovers all configured, unmigrated Official Sync providers (ignoring any prior bare-sync decline), opens a `multiSelect: true` `ctx.userQuestions` checklist, and automatically migrates the selected providers without a duplicate confirmation prompt. Falls back to the usage string when run in a non-interactive host.
+
 ## [0.15.0] - 2026-11-29
 
 ### Added
