@@ -33,12 +33,14 @@ import {
   type PatchReferenceHit,
 } from './opencode-go-patch-file.ts'
 import type { Logger, SettingsMutationOp, SettingsService } from './writer.ts'
-import type {
-  CompatHintsByProtocol,
-  CustomProviderSpec,
-  OfficialAdapterConfig,
-  UpstreamProviderAdapter,
+import {
+  resolveOfficialAdapter,
+  type CompatHintsByProtocol,
+  type CustomProviderSpec,
+  type OfficialAdapterConfig,
+  type UpstreamProviderAdapter,
 } from './official-adapter.ts'
+import type { ModelHintsByProtocol } from './pi-ai-host.ts'
 import {
   cleanupLegacyGoStoreKeys,
   createOfficialMigrationStore,
@@ -118,6 +120,7 @@ export interface OfficialMigrateDeps {
   fetchImpl?: GoFetchLike
   detectHostSessionHeader?: () => boolean
   loadPiAiCompatHints?: () => CompatHintsByProtocol
+  loadPiAiModelHints?: (dataFiles: readonly string[]) => ModelHintsByProtocol
   resolveAsk?: () => AskServiceShape | undefined
   /** Test seam: override migration store creation. */
   storeFor?: (profileKey: string) => OfficialMigrationStore
@@ -416,12 +419,48 @@ async function resolveTargetProfiles(
   }
 
   if (targets.length === 0) {
+    const siblingNotes: string[] = []
+    if (deps.adapter.siblingAdapterIds !== undefined) {
+      for (const siblingId of deps.adapter.siblingAdapterIds) {
+        const sibling = resolveOfficialAdapter(siblingId)
+        if (sibling !== undefined) {
+          siblingNotes.push(`\`/model-sync migrate ${sibling.aliases[0] ?? sibling.id} --all-profiles\``)
+        }
+      }
+    }
+    const suffix = siblingNotes.length > 0 ? ` If you use the sibling variant, try ${siblingNotes.join(' or ')}.` : ''
     return {
       ok: false,
-      error: `No unmigrated profiles with \`providers.${deps.adapter.builtinProviderId}\` found.`,
+      error: `No unmigrated profiles with \`providers.${deps.adapter.builtinProviderId}\` found.${suffix}`,
     }
   }
   return { ok: true, targets }
+}
+
+function findSiblingProviderHint(
+  adapter: UpstreamProviderAdapter,
+  providers: Record<string, unknown>,
+  action: 'migrate' | 'status',
+): string | undefined {
+  if (adapter.siblingAdapterIds === undefined) return undefined
+  for (const siblingId of adapter.siblingAdapterIds) {
+    const sibling = resolveOfficialAdapter(siblingId)
+    if (sibling === undefined) continue
+    const siblingAlias = sibling.aliases[0] ?? sibling.id
+    const hasBuiltin = providers[sibling.builtinProviderId] !== undefined
+    const hasCustom = Object.values(sibling.defaultSlotRoutes).some((r) => providers[r] !== undefined)
+    if (hasBuiltin) {
+      return action === 'migrate'
+        ? `Found existing Builtin Provider \`providers.${sibling.builtinProviderId}\` — did you mean \`/model-sync migrate ${siblingAlias}\`?`
+        : `Hint: found \`providers.${sibling.builtinProviderId}\` in this profile — use \`/model-sync status ${siblingAlias}\` or \`/model-sync migrate ${siblingAlias}\`.`
+    }
+    if (hasCustom) {
+      return action === 'migrate'
+        ? `Found existing Managed Custom Provider for \`${sibling.id}\` — did you mean \`/model-sync ${siblingAlias}\`?`
+        : `Hint: found Managed Custom Provider for \`${sibling.id}\` in this profile — use \`/model-sync status ${siblingAlias}\`.`
+    }
+  }
+  return undefined
 }
 
 async function prepareProfilePlan(
@@ -447,9 +486,11 @@ async function prepareProfilePlan(
   const providers = (llmDesc?.user?.providers as Record<string, unknown> | undefined) ?? {}
   const rawBuiltin = providers[adapter.builtinProviderId]
   if (rawBuiltin === undefined || rawBuiltin === null || typeof rawBuiltin !== 'object' || Array.isArray(rawBuiltin)) {
+    const siblingHint = findSiblingProviderHint(adapter, providers, 'migrate')
+    const baseMsg = `[${target.profileKey}] No existing Builtin Provider \`providers.${adapter.builtinProviderId}\` found. Please configure \`${adapter.builtinProviderId}\` and its API key first; blank profiles cannot initialize via migrate.`
     return {
       ok: false,
-      error: `[${target.profileKey}] No existing Builtin Provider \`providers.${adapter.builtinProviderId}\` found. Please configure \`${adapter.builtinProviderId}\` and its API key first; blank profiles cannot initialize via migrate.`,
+      error: siblingHint !== undefined ? `${baseMsg} ${siblingHint}` : baseMsg,
     }
   }
   const previousBuiltinSection = structuredClone(rawBuiltin as Record<string, unknown>)
@@ -476,6 +517,7 @@ async function prepareProfilePlan(
     fetchImpl: deps.fetchImpl,
     detectHostSessionHeader: deps.detectHostSessionHeader,
     loadPiAiCompatHints: deps.loadPiAiCompatHints,
+    loadPiAiModelHints: deps.loadPiAiModelHints,
   })
   if (!fetched.ok || fetched.providers.length === 0) {
     return {
@@ -652,7 +694,9 @@ export async function runOfficialMigrate(
           : {}),
       }
       await plan.store.write(record)
-      await cleanupLegacyGoStoreKeys(accessor, plan.target.profileKey, Object.values(deps.config.routes))
+      if (deps.adapter.id === 'opencode-go') {
+        await cleanupLegacyGoStoreKeys(accessor, plan.target.profileKey, Object.values(deps.config.routes))
+      }
     }
 
     if (plans.some((p) => p.target.isCurrent)) {
@@ -801,14 +845,16 @@ export async function runOfficialStatus(
   const providers = (llmDesc?.user?.providers as Record<string, unknown> | undefined) ?? {}
   const record = profileKey !== undefined ? await storeForProfile(deps, profileKey).read() : undefined
 
-  const hostNative = (deps.detectHostSessionHeader ?? adapter.detectHostSessionHeader ?? (() => false))()
   const lines: string[] = [
     `${adapter.displayName} (${adapter.id}) status:`,
     `- profile: ${profileKey ?? '(unknown)'}`,
     `- migration: ${record !== undefined ? `migrated (at ${new Date(record.migratedAt).toISOString()}, keyRef=${record.apiKeyEnv})` : 'not migrated'}`,
     `- auto-sync interval: ${config.intervalMinutes} min (0 = manual only)`,
-    `- sessionHeader: mode=${config.sessionHeader}, host-native=${hostNative ? 'yes' : 'no'}`,
   ]
+  if (adapter.detectHostSessionHeader !== undefined) {
+    const hostNative = (deps.detectHostSessionHeader ?? adapter.detectHostSessionHeader)()
+    lines.push(`- sessionHeader: mode=${config.sessionHeader}, host-native=${hostNative ? 'yes' : 'no'}`)
+  }
 
   const hasLegacyBuiltin = providers[adapter.builtinProviderId] !== undefined
   if (hasLegacyBuiltin) {
@@ -827,7 +873,10 @@ export async function runOfficialStatus(
     const section = providers[routeId] as { api?: string; models?: unknown[]; headers?: Record<string, string> } | undefined
     if (section !== undefined) {
       const count = Array.isArray(section.models) ? section.models.length : 0
-      lines.push(`- custom ${routeId}: active (api=${section.api ?? '?'}, models=${count}, static-headers=${section.headers ? 'yes' : 'no'})`)
+      const headerNote = (adapter.detectHostSessionHeader !== undefined || section.headers !== undefined)
+        ? `, static-headers=${section.headers ? 'yes' : 'no'}`
+        : ''
+      lines.push(`- custom ${routeId}: active (api=${section.api ?? '?'}, models=${count}${headerNote})`)
     }
   }
 
@@ -844,6 +893,7 @@ export async function runOfficialStatus(
       fetchImpl: deps.fetchImpl,
       detectHostSessionHeader: deps.detectHostSessionHeader,
       loadPiAiCompatHints: deps.loadPiAiCompatHints,
+      loadPiAiModelHints: deps.loadPiAiModelHints,
     })
     if (!fetched.ok) {
       lines.push(`- official API: error (${fetched.error?.message ?? 'unknown'})`)
@@ -854,9 +904,14 @@ export async function runOfficialStatus(
   }
 
   if (record === undefined) {
-    lines.push(hasLegacyBuiltin
-      ? `Hint: run \`/model-sync migrate ${alias}\` to detach into Managed Custom Providers.`
-      : `Hint: configure \`${adapter.builtinProviderId}\` in settings first, then run \`/model-sync migrate ${alias}\`.`)
+    if (hasLegacyBuiltin) {
+      lines.push(`Hint: run \`/model-sync migrate ${alias}\` to detach into Managed Custom Providers.`)
+    } else {
+      const siblingHint = findSiblingProviderHint(adapter, providers, 'status')
+      lines.push(
+        siblingHint ?? `Hint: configure \`${adapter.builtinProviderId}\` in settings first, then run \`/model-sync migrate ${alias}\`.`,
+      )
+    }
   }
 
   return { kind: 'success', text: lines.join('\n') }

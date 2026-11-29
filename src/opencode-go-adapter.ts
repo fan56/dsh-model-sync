@@ -20,9 +20,8 @@
  * @module dsh-model-sync/opencode-go-adapter
  */
 
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import { dirname, join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { SettingsModelProfile } from './translate.ts'
 import {
   OPENCODE_GO_DEFAULT_INTERVAL_MINUTES,
@@ -37,6 +36,13 @@ import type {
   OfficialFetchResult,
   UpstreamProviderAdapter,
 } from './official-adapter.ts'
+import {
+  filterOfferedCompat,
+  loadPiAiModelHints,
+  resolveHostPiAiRoots,
+} from './pi-ai-host.ts'
+
+export { filterOfferedCompat }
 
 export type OpenCodeGoSlot = 'chat' | 'msg' | 'resp' | 'google'
 
@@ -106,52 +112,6 @@ const PROTOCOL_PRIORITY: readonly string[] = [
 
 const THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 
-/**
- * Exact set of compat fields offered by `dsh-llm-pi-ai` per protocol.
- * Withheld pi-ai fields (e.g. `supportsMidConvoSystemMessages`,
- * `sessionAffinityFormat`, `supportsAdditionalTools`) MUST NOT be written to
- * Custom Providers or `dsh-llm-pi-ai` strict validation rejects the write.
- */
-const OFFERED_COMPAT_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
-  'openai-completions': new Set([
-    'supportsStore',
-    'supportsDeveloperRole',
-    'supportsReasoningEffort',
-    'supportsUsageInStreaming',
-    'supportsFinishReason',
-    'maxTokensField',
-    'requiresToolResultName',
-    'requiresAssistantAfterToolResult',
-    'requiresThinkingAsText',
-    'requiresReasoningContentOnAssistantMessages',
-    'thinkingFormat',
-    'chatTemplateKwargs',
-    'chatTemplateArgs',
-    'supportsThinkingTokenBudget',
-    'thinkingTokenBudgetField',
-    'vllmPriority',
-    'supportsStrictMode',
-    'cacheControlFormat',
-    'supportsLongCacheRetention',
-  ]),
-  'openai-responses': new Set([
-    'supportsDeveloperRole',
-    'supportsMaxOutputTokens',
-    'supportsStrictMode',
-    'supportsLongCacheRetention',
-  ]),
-  'anthropic-messages': new Set([
-    'supportsEagerToolInputStreaming',
-    'supportsLongCacheRetention',
-    'supportsCacheControlOnTools',
-    'supportsTemperature',
-    'forceAdaptiveThinking',
-    'allowEmptySignature',
-    'supportsStrictTools',
-  ]),
-  'google-generative-ai': new Set(),
-}
-
 export const OPENCODE_STATIC_SESSION_HEADERS: Readonly<Record<string, string>> = {
   'x-opencode-session': 'dsh-opencode-go',
 }
@@ -188,22 +148,6 @@ export function pickOfficialProtocol(entry: GoModelRecord): { protocol: string; 
     if (slot !== undefined) return { protocol: candidate, slot }
   }
   return undefined
-}
-
-export function filterOfferedCompat(
-  api: string,
-  rawCompat: Readonly<Record<string, unknown>> | undefined,
-): Record<string, unknown> | undefined {
-  if (rawCompat === undefined) return undefined
-  const allowed = OFFERED_COMPAT_KEYS[api]
-  if (allowed === undefined || allowed.size === 0) return undefined
-  const out: Record<string, unknown> = {}
-  for (const [key, value] of Object.entries(rawCompat)) {
-    if (allowed.has(key) && value !== undefined) {
-      out[key] = value
-    }
-  }
-  return Object.keys(out).length > 0 ? out : undefined
 }
 
 /** Map one normalized official record to a Custom Provider model profile. */
@@ -246,63 +190,6 @@ export function mapGoRecordToCustomProfile(
 }
 
 /**
- * Locate the running host's `@earendil-works/pi-ai` package root.
- * Checks the running process (Electron `app.asar` / `process.argv[1]` /
- * module resolution) BEFORE `DSH_CLOSURE_DIR`, so an older Electron Desktop
- * runtime is never misidentified from a newer CLI `dsh` install.
- */
-function resolveHostPiAiRoots(): string[] {
-  const candidates: string[] = []
-  const tryResolveFromBase = (baseFile: string): void => {
-    try {
-      const req = createRequire(baseFile)
-      try {
-        const dshPiAiPkg = req.resolve('@deepseek-ai/dsh-llm-pi-ai/package.json')
-        const hostReq = createRequire(dshPiAiPkg)
-        candidates.push(dirname(hostReq.resolve('@earendil-works/pi-ai/package.json')))
-      } catch {
-        // Not found via dsh-llm-pi-ai; try direct pi-ai resolution
-      }
-      try {
-        candidates.push(dirname(req.resolve('@earendil-works/pi-ai/package.json')))
-      } catch {
-        // ignore
-      }
-    } catch {
-      // ignore invalid base path
-    }
-  }
-
-  const resPath = (process as { resourcesPath?: string }).resourcesPath
-  if (typeof resPath === 'string' && resPath.length > 0) {
-    const asarPkg = join(resPath, 'app.asar', 'package.json')
-    if (existsSync(asarPkg)) tryResolveFromBase(asarPkg)
-  }
-
-  if (typeof process.argv[1] === 'string' && process.argv[1].length > 0) {
-    try {
-      tryResolveFromBase(realpathSync(process.argv[1]))
-    } catch {
-      tryResolveFromBase(process.argv[1])
-    }
-  }
-
-  tryResolveFromBase(import.meta.url)
-
-  const closureDir = process.env.DSH_CLOSURE_DIR
-  if (typeof closureDir === 'string' && closureDir.length > 0) {
-    try {
-      const direct = join(dirname(realpathSync(closureDir)), '@earendil-works', 'pi-ai')
-      if (existsSync(join(direct, 'package.json'))) candidates.push(direct)
-    } catch {
-      // ignore
-    }
-  }
-
-  return [...new Set(candidates)]
-}
-
-/**
  * Detect whether the running host's `@earendil-works/pi-ai` exports
  * `getOpenCodeSessionHeaders` (added in pi-ai 1.6.0, which automatically
  * injects `x-opencode-session` for Custom Providers targeting `opencode.ai`).
@@ -310,18 +197,17 @@ function resolveHostPiAiRoots(): string[] {
  * static header fallback instead of hitting HTTP 400.
  */
 export function detectHostOpenCodeSessionSupport(): boolean {
-  for (const root of resolveHostPiAiRoots()) {
-    const identityPath = join(root, 'dist', 'utils', 'identity.js')
-    if (!existsSync(identityPath)) continue
-    try {
-      const content = readFileSync(identityPath, 'utf8')
-      if (content.includes('getOpenCodeSessionHeaders')) return true
-      return false
-    } catch {
-      return false
-    }
+  const roots = resolveHostPiAiRoots()
+  const runningRoot = roots[0]
+  if (runningRoot === undefined) return false
+  const identityPath = join(runningRoot, 'dist', 'utils', 'identity.js')
+  if (!existsSync(identityPath)) return false
+  try {
+    const content = readFileSync(identityPath, 'utf8')
+    return content.includes('getOpenCodeSessionHeaders')
+  } catch {
+    return false
   }
-  return false
 }
 
 /**
@@ -329,32 +215,20 @@ export function detectHostOpenCodeSessionSupport(): boolean {
  * `opencode-go.json` data file (never used to filter models).
  */
 export function loadDefaultPiAiCompatHints(): CompatHintsByProtocol {
-  for (const root of resolveHostPiAiRoots()) {
-    const dataPath = join(root, 'dist', 'providers', 'data', 'opencode-go.json')
-    if (!existsSync(dataPath)) continue
-    try {
-      const raw = JSON.parse(readFileSync(dataPath, 'utf8')) as Record<
-        string,
-        Record<string, { compat?: Record<string, unknown> } | null>
-      >
-      const out: Record<string, Record<string, Record<string, unknown>>> = {}
-      for (const [api, models] of Object.entries(raw)) {
-        if (typeof models !== 'object' || models === null) continue
-        const byId: Record<string, Record<string, unknown>> = {}
-        for (const [id, model] of Object.entries(models)) {
-          if (model !== null && typeof model === 'object' && model.compat !== undefined && typeof model.compat === 'object') {
-            const filtered = filterOfferedCompat(api, model.compat)
-            if (filtered !== undefined) byId[id] = filtered
-          }
-        }
-        if (Object.keys(byId).length > 0) out[api] = byId
+  const hints = loadPiAiModelHints(['opencode-go.json'])
+  const out: Record<string, Record<string, Record<string, unknown>>> = {}
+  for (const [api, byId] of Object.entries(hints)) {
+    const compatById: Record<string, Record<string, unknown>> = {}
+    for (const [id, hint] of Object.entries(byId)) {
+      if (hint.compat !== undefined) {
+        compatById[id] = hint.compat
       }
-      return out
-    } catch {
-      return {}
+    }
+    if (Object.keys(compatById).length > 0) {
+      out[api] = compatById
     }
   }
-  return {}
+  return out
 }
 
 export const opencodeGoAdapter: UpstreamProviderAdapter = {

@@ -250,9 +250,9 @@ await checkAsync('unsupported provider returns explicit unsupported error for sy
     },
   })
   apply(ctx, config)
-  const resSync = await state.definitions[0].handler(fakeInvocation('zai-coding-cn'))
+  const resSync = await state.definitions[0].handler(fakeInvocation('minimax-cn'))
   assert.equal(resSync.kind, 'error')
-  assert.match(resSync.text, /zai-coding-cn/)
+  assert.match(resSync.text, /minimax-cn/)
   assert.match(resSync.text, /not supported/i)
 
   const resMigrate = await state.definitions[0].handler(fakeInvocation('migrate minimax-cn'))

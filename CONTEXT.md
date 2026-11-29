@@ -13,7 +13,7 @@ An independent provider declared outside the host `pi-ai` built-in catalog with 
 _Avoid_: customer provider, slot, 托管路由
 
 **Upstream Provider Adapter**:
-A provider-specific integration that fetches a vendor's official model-listing API and maps it into one or more Managed Custom Providers (starting with OpenCode Go).
+A provider-specific integration that fetches a vendor's official model-listing API and maps it into one or more Managed Custom Providers (supporting OpenCode Go and Z.AI `zai-coding-cn` / `zai`).
 _Avoid_: native fetcher, sync source
 
 **Protocol Slot**:

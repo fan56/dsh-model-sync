@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-11-29
+
+### Added
+
+- **Z.AI Official Sync & Migration adapters (`zai-coding-cn` and `zai`).** Adds full Official Sync, Migration, Rollback, Status, and configurable hourly auto-sync (`defaultIntervalMinutes: 60`, `0` = manual only) for both China mainland (`zai-coding-cn` / alias `zai-cn`, `https://open.bigmodel.cn/api/coding/paas/v4/models` -> `zai-coding-cn-chat`) and international (`zai`, `https://api.z.ai/api/coding/paas/v4/models` -> `zai-chat`).
+  - Official `/models` response is 100% the source of truth (zero filtering against `pi-ai` or `pi.dev`).
+  - Known models are enriched non-destructively from host `pi-ai` data files (`['zai-coding-cn.json', 'zai.json']` / `['zai.json', 'zai-coding-cn.json']`) with `name`, `contextWindow`, `maxTokens`, `input`, valid `reasoningEfforts` (never emitting `null` for non-`off` levels), and whitelisted `compat` overrides (excluding withheld fields like `zaiToolStream`).
+  - Unknown/new official models emit clean minimal entries inheriting route-level `compat` (`{ supportsStore: false, maxTokensField: 'max_tokens', thinkingFormat: 'zai', supportsStrictMode: true }`) and host defaults.
+  - Strict 1:1 resolution with explicit cross-variant hints when invoking `zai` on a `zai-coding-cn` profile (or vice versa).
+
+### Fixed
+
+- **Fix `pi-ai` `"chat:<id>"` data-file key-prefix lookup in host compat/metadata hint loader (`src/pi-ai-host.ts`).** Host `@earendil-works/pi-ai/dist/providers/data/*.json` files key model records as `"chat:<id>"` (e.g. `"chat:deepseek-v4.1-flash"`, `"chat:glm-5.3-flash"`). Extracting the canonical `model.id` (with `<prefix>:` stripped as fallback) fixes missing per-model compat hints such as `deepseek-v4.1-flash`'s `thinkingFormat: 'deepseek'` on `opencode-go-chat`, and enables non-filtering metadata enrichment for Z.AI.
+- **Fix `resolveHostPiAiRoots()` discovery (`src/pi-ai-host.ts`).** Replaced `require.resolve('@earendil-works/pi-ai/package.json')` (which threw `ERR_PACKAGE_PATH_NOT_EXPORTED` because `pi-ai` omits `./package.json` from its `exports` map) with direct ancestor `node_modules/@earendil-works/pi-ai` walks checking Electron Desktop's `app.asar/dsh` path before CLI/fallback roots, and restricted `detectHostOpenCodeSessionSupport()` to the primary running host root.
+- **Guard `cleanupLegacyGoStoreKeys` in `src/official-migrate.ts`** so non-`opencode-go` migrations never delete legacy OpenCode Go store keys, and suppress OpenCode-only `sessionHeader` status/sync output lines on adapters without `detectHostSessionHeader`.
+
 ## [0.13.1] - 2026-11-29
 
 ### Fixed

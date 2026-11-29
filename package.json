@@ -1,7 +1,7 @@
 {
   "name": "@aiwayds/dsh-model-sync",
-  "version": "0.13.1",
-  "description": "dsh plugin: sync pi.dev Builtin Providers and detach supported Official Sync vendors (OpenCode Go) into per-protocol Managed Custom Providers",
+  "version": "0.14.0",
+  "description": "dsh plugin: sync pi.dev Builtin Providers and detach supported Official Sync vendors (OpenCode Go, Z.AI) into per-protocol Managed Custom Providers",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -34,7 +34,7 @@
     "build": "tsc -p tsconfig.json",
     "check": "tsc --noEmit -p tsconfig.json",
     "pretest": "tsc -p tsconfig.json",
-    "test": "node --test test/live-catalog.test.mjs test/diff.test.mjs test/translate.test.mjs test/writer.test.mjs test/writer-overrides.test.mjs test/remote-catalog.test.mjs test/provider-native.test.mjs test/serviceability.test.mjs test/command.test.mjs test/real-cordis.test.mjs test/route-credential.test.mjs test/legacy-import.test.mjs test/packaged-upgrade.test.mjs test/opencode-go-source.test.mjs test/opencode-go-lock-hardening.test.mjs test/official-adapter.test.mjs test/official-sync.test.mjs test/official-migrate.test.mjs test/official-scheduler.test.mjs",
+    "test": "node --test test/live-catalog.test.mjs test/diff.test.mjs test/translate.test.mjs test/writer.test.mjs test/writer-overrides.test.mjs test/remote-catalog.test.mjs test/provider-native.test.mjs test/serviceability.test.mjs test/command.test.mjs test/real-cordis.test.mjs test/route-credential.test.mjs test/legacy-import.test.mjs test/packaged-upgrade.test.mjs test/opencode-go-source.test.mjs test/opencode-go-lock-hardening.test.mjs test/official-adapter.test.mjs test/official-sync.test.mjs test/official-migrate.test.mjs test/official-scheduler.test.mjs test/zai-adapter.test.mjs",
     "smoke": "node scripts/smoke-boot.mjs"
   },
   "dependencies": {},
