@@ -161,7 +161,7 @@ await checkAsync('registers /model-sync immediately when the registry is already
   assert.equal(typeof descriptor.input?.hint, 'string', 'descriptor.input.hint is a string')
   assert.ok(descriptor.input.hint.trim().length > 0, 'descriptor.input.hint is non-empty')
   assert.ok(
-    descriptor.input.hint.includes('migrate') && descriptor.input.hint.includes('migrate-go'),
+    descriptor.input.hint.includes('migrate') && descriptor.input.hint.includes('rollback'),
     `hint names the subcommands, got: ${descriptor.input.hint}`,
   )
   assert.equal(descriptor.input.attachments, undefined, 'attachments stay undeclared (refused)')
@@ -424,6 +424,133 @@ await checkAsync('settings mode: providerNativeFetch=false keeps the old pi.dev-
     process.env.HOME = realHome
     resetModelsStoreCache()
     rmSync(scratchHome, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Official Sync E2E under real cordis + real commands registry
+// ---------------------------------------------------------------------------
+await checkAsync('official sync e2e: migrate go -> sync go -> bare skip -> rollback go', async () => {
+  const { readFileSync: readSync, writeFileSync: writeSync, mkdirSync: mkDir } = await import('node:fs')
+  const goFixture = JSON.parse(readSync(new URL('./fixtures/opencode-go-models.json', import.meta.url), 'utf8'))
+  const scratch = mkdtempSync(join(tmpdir(), 'model-sync-official-cordis-'))
+  const profileDir = join(scratch, 'profiles', 'demo')
+  mkDir(profileDir, { recursive: true })
+  writeSync(join(profileDir, 'cordis.patch.yml'), '- id: llm-pi-ai\n  config:\n    providers:\n      opencode-go:\n        apiKeyEnv: OPENCODE_GO_API_KEY\n')
+  const storePath = join(scratch, 'models-store.json')
+
+  let rev = 1
+  const state = {
+    providers: {
+      'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY', models: [{ id: 'deepseek-v4.1-flash' }] },
+    },
+    defaultModel: {
+      provider: 'opencode-go',
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: 'high',
+    },
+  }
+
+  const root = new Context()
+  root.provide('settings', {
+    describe() {
+      return [
+        { ns: 'llm-pi-ai', revision: rev, user: { providers: structuredClone(state.providers) } },
+        { ns: 'agent-default-model', revision: rev, user: structuredClone(state.defaultModel) },
+      ]
+    },
+    async mutate(ns, ops, expectedRevision) {
+      if (expectedRevision !== undefined && expectedRevision !== rev) {
+        throw Object.assign(new Error('conflict'), { code: 'SETTINGS_CONFLICT' })
+      }
+      if (ns === 'llm-pi-ai') {
+        for (const op of ops) {
+          if (op.path[0] === 'providers' && op.path.length === 2) {
+            if (op.op === 'unset') delete state.providers[op.path[1]]
+            else state.providers[op.path[1]] = structuredClone(op.value)
+          }
+        }
+      } else if (ns === 'agent-default-model') {
+        for (const op of ops) {
+          if (op.path.length === 1) {
+            if (op.op === 'unset') delete state.defaultModel[op.path[0]]
+            else state.defaultModel[op.path[0]] = structuredClone(op.value)
+          }
+        }
+      }
+      rev += 1
+    },
+  })
+  root.provide('profileContext', { name: 'demo', dir: profileDir })
+  root.provide('credentials', {
+    async describe(ref) { return { configured: ref === 'OPENCODE_GO_API_KEY' } },
+    async resolve(ref) { return ref === 'OPENCODE_GO_API_KEY' ? { value: 'sk-cordis-go' } : undefined },
+  })
+  root.provide('launchEnvironment', { get: () => undefined })
+  root.provide(plugin.OFFICIAL_FETCH_SERVICE, async () => ({ status: 200, json: async () => goFixture }))
+  root.provide(plugin.OFFICIAL_SESSION_HEADER_DETECT_SERVICE, () => true)
+  root.provide(plugin.OFFICIAL_COMPAT_HINTS_SERVICE, () => ({}))
+  root.provide(plugin.OFFICIAL_MIGRATION_PATHS_SERVICE, {
+    home: scratch,
+    modelsStorePath: storePath,
+    profilesDir: join(scratch, 'profiles'),
+  })
+
+  root.plugin(commandsPlugin)
+  const fiber = root.plugin(plugin, {
+    writeMode: 'settings',
+    intervalMinutes: 0,
+    startupDelaySeconds: 3600,
+    managedRoutes: ['opencode-go'],
+    officialSync: { 'opencode-go': { intervalMinutes: 0 } },
+  })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => { throw new Error('unexpected global fetch') }
+
+  try {
+    await fiber
+    const cmd = root.get('commands').find(undefined, 'model-sync')
+    const invoke = (rawInput) => cmd.handler({
+      commandId: 'c1',
+      agent: { id: 'a1' },
+      rawInput,
+      attachments: [],
+      signal: new AbortController().signal,
+    })
+
+    // 1. Unsupported provider
+    const unsup = await invoke('zai-coding-cn')
+    assert.equal(unsup.kind, 'error')
+    assert.match(unsup.text, /not supported/i)
+
+    // 2. Migrate go
+    const mig = await invoke('migrate go --confirm')
+    assert.equal(mig.kind, 'success', mig.text)
+    assert.equal(state.providers['opencode-go'], undefined)
+    assert.ok(state.providers['opencode-go-chat'])
+    assert.equal(state.defaultModel.provider, 'opencode-go-chat')
+
+    // 3. Manual /model-sync go
+    const syncGo = await invoke('go')
+    assert.equal(syncGo.kind, 'success', syncGo.text)
+    assert.match(syncGo.text, /up to date/)
+
+    // 4. Bare /model-sync skips migrated opencode-go
+    const bare = await invoke('')
+    assert.equal(bare.kind, 'success', bare.text)
+    assert.match(bare.text, /opencode-go: skipped — migrated to official custom providers/)
+
+    // 5. Rollback go
+    const rb = await invoke('rollback go --confirm')
+    assert.equal(rb.kind, 'success', rb.text)
+    assert.ok(state.providers['opencode-go'])
+    assert.equal(state.providers['opencode-go-chat'], undefined)
+    assert.equal(state.defaultModel.provider, 'opencode-go')
+  } finally {
+    await fiber.dispose()
+    globalThis.fetch = originalFetch
+    resetModelsStoreCache()
+    rmSync(scratch, { recursive: true, force: true })
   }
 })
 

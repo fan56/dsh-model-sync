@@ -30,9 +30,12 @@ https://github.com/user-attachments/assets/c3f9c8b1-ea5e-470c-b8a8-60a81fc5c20a
 - **定时刷新。** `intervalMinutes` 周期轮（默认 240，即 4 小时）加 `startupDelaySeconds` 启动延迟（默认 5 秒）；每轮自动刷新输出的报告与手动刷新完全相同。`0` 表示关闭周期（仅启动时刷一次）。配置变更时周期会实时重新挂载（`src/index.ts`）。
 - **变更报告 / diff。** 每轮报告新增/移除的模型 id（`diffModelIds`）；`settings` 模式下还会对照当前原始 settings 报告新增/移除/变更的条目（`diffEntries`，`diff.ts`）。被丢弃（dropped）与降级（degraded）的条目连同原因一并报告。
 - **`modelSync` 服务。** 对外暴露 `modelSync` 服务（`syncNow()`），UI 调用它即可强制跑一轮刷新并读取报告。
-- **`/model-sync` 命令。** 插件自行通过共享的 dsh 命令注册表（`@deepseek-ai/dsh-commands`）注册 `/model-sync` 斜杠命令，所有交互式 UI 自动发现并列出——UI 侧零配合。执行它当场强制跑一轮刷新，输出的报告与定时轮完全相同；同步范围由 `managedRoutes` 决定（裸命令后附带的额外参数会被忽略）。命令注册表是可选 peer：没有命令注册服务的宿主照常降级，定时刷新与 `modelSync` 服务不受影响。其子命令为 `go`/`status`（跑一整轮 opencode-go 同步）、`adopt go`（带采纳跑同一轮）、`migrate plan|apply|rollback|status`（唯一经显式令牌三重门把守的写入路径；`plan` 只读，`apply` 需要 plan hash、6 位确认码与 `--ack-managed`）以及 `migrate-go`（一键完成整段迁移：plan + 文件备份 + 一次命令内确认 + apply，见下文）。`eject` 已下线——回退只用 `migrate rollback`。
-- **opencode-go 同步（需显式开启）。** 设 `opencode.go.enabled: true` 后，三条路由——`opencode-go`（chat-completions）、`opencode-go-msg`（messages）、`opencode-go-resp`（responses）——改为从官方公开 `/v1/models` 清单同步，而非 pi.dev。默认关闭，因此现存手写的 opencode-go 列表在开启前保持冻结。这三条 go 路由与上文的默认 pi.dev `managedRoutes` 相互独立。
-- **`/opencode-status` 只读诊断。** 对照官方 opencode-go `/v1/models` 清单与当前 profile 的路由（零写入、不改 settings）。
+- **`/model-sync` 命令。** 插件自行通过共享的 dsh 命令注册表（`@deepseek-ai/dsh-commands`）注册 `/model-sync` 斜杠命令，所有交互式 UI 自动发现。裸 `/model-sync` 对 Builtin Provider 执行 `pi.dev` 同步（自动跳过已迁移到官方同步轨道的 provider）。子命令：
+  - `/model-sync <provider>`（如 `/model-sync go` 或 `/model-sync opencode-go`）：手动从厂商官方 models API 同步最新模型；未适配的 provider 显式返回「不支持」。
+  - `/model-sync migrate <provider> [--all-profiles] [--confirm]`（兼容 `migrate-go`）：从已有 Builtin Provider 提取 Key，单次确认与备份后创建按协议拆分的独立 Managed Custom Provider、删除旧 Builtin Provider、自动改写 `agent-default-model`，并启用默认 60 分钟自动更新。
+  - `/model-sync rollback <provider> [--confirm]`：还原旧 Builtin Provider 与 `agent-default-model`、删除新建 Custom Provider、停止定时同步。
+  - `/model-sync status [provider]`（兼容 `/opencode-status`）：只读诊断状态与官方模型清单。
+- **官方独立托管同步（`officialSync.opencode-go`，首个支持）。** 迁移后彻底脱离 `pi-ai` 内置 `opencode-go` 目录，拆分为独立的 `opencode-go-chat` / `opencode-go-msg` / `opencode-go-resp` / `opencode-go-google`，100% 以官方 `/v1/models` 为真源（绝不因宿主内置目录滞后而丢模型）；默认每 60 分钟自动同步一次（可配，`0` = 仅手动）；`sessionHeader: 'auto'` 会探测当前运行宿主的 `pi-ai` 能力，仅在缺少原生 `getOpenCodeSessionHeaders` 的旧版宿主（如 Desktop `0.2.2-rc.5`）上自动补静态 `x-opencode-session` 头防止 400。
 - **翻译规则。** pi.dev 条目被翻译成 settings 可写的模型 profile（`translate.ts`）：base-matching 与 base-less 分类、`reasoningEfforts` 推导（S2 gate）、`compat` 门控到 `openai-completions`（S5 gate）、`maxTokens` 处理，以及混合协议路由的丢弃逻辑。容量值另有卫生门：非正整数的 `contextWindow`，或不是「严格小于 contextWindow 的正整数」的 `maxTokens`（有的列表会把 context window 回声填进 maxTokens），一律跳过不写，并在报告中以降级警告说明。
 - **你的覆盖不会被吃掉。** `modelOverrides` 是你自己的按模型调整通道（think level、收窄 context window 等）。dsh 拒绝 models 列表与非空 modelOverrides 并存，因此同步会把覆盖字段折叠进写入的 models、在同一次写入中清掉该键，并把原值存进 `~/.dsh/models-store.json` 逐轮回放——只要路由仍被托管，覆盖就持续压过同步值。
 - **默认安全的开关：**
@@ -84,7 +87,10 @@ dsh plugin remove @aiwayds/dsh-model-sync
 | `forceMaxReasoningEffort` | `false` | 对 `thinkingFormat` 非空的模型强制 max reasoning effort |
 | `providerNativeFetch` | `true` | 把各厂商自家的 `/models` 列表并入 pi.dev 结果（只增不减） |
 | `keepDeprecatedBuiltin` | `false` | 重新同步官方默认列表已移除的内置 id（dsh 0.1.7 移除了 `deepseek-v4-flash` / `deepseek-v4-flash-vision-exp`；dsh 0.2.0 移除了 opencode-go 的 `omen-alpha` 与 zai-coding-cn 的 `glm-4.7` / `glm-5-turbo` / `glm-5.1` / `glm-5.2` / `glm-5.2-highspeed` / `glm-5v-turbo`；快照保留数据但默认不再同步） |
-| `opencode.go.enabled` | `false` | 开启则对三条 `opencode-go*` 路由改用官方清单同步；默认关闭使现存手写 opencode-go 列表保持冻结（需要同步时显式设 `true`） |
+| `officialSync.opencode-go.intervalMinutes` | `60` | 迁移后自动同步间隔（分钟）；`0` = 仅手动 `/model-sync go` |
+| `officialSync.opencode-go.modelsUrl` | `https://opencode.ai/inference/go/v1/models` | OpenCode Go 官方 `/v1/models` 接口 |
+| `officialSync.opencode-go.sessionHeader` | `'auto'` | `'auto'`（仅在缺少原生注入的旧宿主上写静态 `x-opencode-session` 头）、`'static'` 或 `'none'` |
+| `officialSync.opencode-go.routes` | `opencode-go-{chat,msg,resp,google}` | 各协议槽位对应的 Custom Provider 名称 |
 
 示例：
 
@@ -117,23 +123,18 @@ providers:
 
 另外列表数据本身可能有噪声：容量值有卫生门（正整数；`maxTokens` 必须严格小于 `contextWindow`），被剥离的值会在同步报告里以 `DEGRADED` 行连同原因出现。
 
-### 手动刷新：`/model-sync` 与 `/opencode-status`
+### 手动刷新与官方同步：`/model-sync`、`/model-sync migrate`、`/model-sync rollback`
 
-在任意交互式 UI 里输入 `/model-sync` 即可当场强制跑一轮同步。命令由插件自己注册进共享命令注册表（`@deepseek-ai/dsh-commands`），UI 自动发现。它返回与定时轮相同的报告；同步范围由 `managedRoutes` 决定，裸命令后附带的额外参数会被忽略。没有命令注册服务的宿主会平滑降级——定时刷新与 `modelSync` 服务照常工作。
+在任意交互式 UI 里输入裸 `/model-sync` 即可对 Builtin Provider 跑一轮 `pi.dev` 同步（已迁移到官方轨道的 provider 会自动跳过）。
 
-opencode-go 增加了子命令：`/model-sync go`（或 `status`）跑一整轮 go 同步，`/model-sync adopt go` 带采纳跑同一轮，`/model-sync migrate plan|apply|rollback|status` 是唯一经显式令牌三重门把守的写入路径——`plan` 只读，`apply` 需要 plan hash、6 位确认码与 `--ack-managed`。`eject` 已下线，回退请用 `migrate rollback`。`/opencode-status` 是另一条只读诊断命令，对照官方清单与当前 profile 路由，从不写入 settings 或凭据。desktop/web GUI 客户端只会把自由文本参数回传给声明了 `input` 描述符的命令——`/model-sync` 本版已声明，因此上述子命令在 GUI 里同样可用（hint 仅用于提示，参数解析仍在 handler 内）。
+针对官方独立托管轨道（目前支持 OpenCode Go；未适配的 provider 一律显式提示不支持）：
 
-### 一键迁移：`/model-sync migrate-go`
+- `/model-sync migrate go [--all-profiles] [--confirm]`（兼容 `migrate-go`）：要求当前 profile 存在旧 `providers.opencode-go`（空白 profile 不可用 migrate 初始化）；提取其 `apiKeyEnv` 并拉通官方 `/v1/models`；备份 `cordis.patch.yml` 与 `models-store.json`；单次交互确认（无交互通道时需显式传 `--confirm`）；创建按协议拆分的 Managed Custom Provider（`opencode-go-chat` / `opencode-go-msg` / `opencode-go-resp` / `opencode-go-google`），删掉旧 `opencode-go`，自动改写 `agent-default-model` 并提示其他引用，随即启用每 60 分钟自动同步。
+- `/model-sync go`：手动立即从官方 `/v1/models` 同步最新模型（全量纳入官方模型，不再受宿主内置目录滞后限制；变空的协议槽位自动移除）。
+- `/model-sync rollback go [--confirm]`：备份并单次确认后还原旧 `opencode-go` 与 `agent-default-model`、删除新建的 Custom Provider、停止定时同步。
+- `/model-sync status [go]`（或 `/opencode-status`）：只读诊断当前迁移状态、sessionHeader 探测结果与官方模型数。
 
-`/model-sync migrate-go` 一条命令跑完整段迁移流水线；默认只处理当前 profile，`--all-profiles` 处理全部 patch 里仍带 opencode-go 旧残桩（只有 `models`、无 `api`/`baseURL` 的段）的 profile：
-
-```bash
-/model-sync migrate-go [--all-profiles] [--adopt] [--prune-user-extra] [--rewrite-refs=default-model|config]
-```
-
-固定流水线：生成计划（与 `migrate plan` 打印的同一只读构建）→ 写入前先做文件备份（每个目标 profile 一份 `cordis.patch.yml.bak.<YYYYMMDD-HHMMSS>`，全局一份 `models-store.json.bak.<同一时间戳>`；每类按文件名时间戳保留最新 3 份；备份以 O_EXCL 独占声明创建，经原子 tmp+rename 落盘）→ 仅弹一次交互确认（走宿主 ask-user 通道；题干列出将替换的旧残桩、逐 id 的增/移/删动作行——经 `--adopt`/`--prune-user-extra` 删除的每个 id 单独列出——每个 profile 的摘要、计划「迁移后转为托管」提示的原文（官方清单下架即自动移除）、将新建的槽位与备份路径）→ 经原封不动的 `migrate apply` 同意门执行（hash/确认码由调用侧算出；不存在 `--yes`/`--auto`）。apply 前一刻对所有文件全量重算 sha256，任一文件自备份后被改动即中止该目标（共享 store 则中止整轮），零写入——重跑命令即可。缺凭证 → 在任何外呼、写入、备份之前 fail-closed。确认通道缺失或未应答 → fail-closed，改走手动 `migrate plan`/`apply` 流程并给出已算出的 hash（配置零写入；已生成的备份保留）；ask 之后用户中断（abort）或答案同时勾选两个选项（歧义）一律按取消处理——零写入。任一 apply 失败则中止整批并还原本轮改动的所有文件——但仅当文件内容仍与本轮最后写入的一致：被并发进程改过的文件按 `concurrent modification detected, not restored` 报告并给出备份路径，交由人工处理而不是被覆盖（patch 还原走 apply 同款的原子 io；models-store 还原走与其他 store 写入相同的跨进程锁访问器，绝不裸覆盖；本轮新建的 store 会在同一守卫下移除）。成功后当前 profile 的 `opencode.go.enabled` 置为 `true`，明细日志落在 `~/.dsh/storages/dsh-model-sync/migrate-go-<时间戳>.log`。逐 profile 回退：`/model-sync migrate rollback --plan <planHash>`。
-
-槽位来自顶层 `opencode.go.routes` 配置的解析结果——除非配置（或现存段）要求，不会创建 google 槽，也从不触碰其他 provider。设计取舍与撤销路径见 [ADR 0001：migrate-go 的命令内单次确认](docs/adr/0001-in-command-single-confirmation-for-migrate-go.md)。
+设计取舍与背景见 [ADR 0002：Detach official-API providers into per-protocol Managed Custom Providers](docs/adr/0002-detach-to-per-protocol-custom-providers.md)。
 
 ## 开发
 
