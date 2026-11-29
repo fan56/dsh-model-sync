@@ -156,6 +156,29 @@ check('apply registers exactly one model-sync command definition', () => {
   assert.equal(state.eventListeners.length, 0, 'the event subscription disposes with the effect')
 })
 
+// Regression gate for the desktop/web GUI defect (0.11.0): the client
+// (@deepseek-ai/dsh-client-ui-commands) only claims the text after
+// `/model-sync ` as command arguments when the definition declares `input`.
+// Without it, matchEnter returns undefined and the whole line is sent to the
+// model as chat; from the `/` menu a command without input can only run bare.
+check('model-sync declares an input hint so GUI clients can pass subcommands', () => {
+  const { ctx, state, config } = createFakeContext()
+  apply(ctx, config)
+  const definition = state.definitions.find((d) => d.name === 'model-sync')
+  assert.ok(definition, 'model-sync definition registered')
+  assert.ok(definition.input !== undefined, 'input descriptor declared (client matchEnter requires it)')
+  assert.equal(typeof definition.input.hint, 'string', 'hint is a string')
+  assert.ok(definition.input.hint.trim().length > 0, 'hint is non-empty')
+  assert.ok(definition.input.hint.includes('migrate'), `hint mentions migrate, got: ${definition.input.hint}`)
+  assert.ok(definition.input.hint.includes('migrate-go'), `hint mentions migrate-go, got: ${definition.input.hint}`)
+  assert.notEqual(definition.input.attachments, true,
+    'attachments are not declared (absent/false = the host rejects attachments, as intended)')
+  // Out of scope: the read-only diagnostic keeps its bare-only behavior.
+  const statusDefinition = state.definitions.find((d) => d.name === 'opencode-status')
+  assert.equal(statusDefinition.input, undefined, 'opencode-status input is unchanged by this fix')
+  disposeAll(state)
+})
+
 check('the settings/document-updated listener re-arms without throwing', () => {
   const { ctx, state, config } = createFakeContext()
   apply(ctx, config)
@@ -193,7 +216,9 @@ check('the effect disposer unregisters the command', () => {
 // ---------------------------------------------------------------------------
 // Handler behavior
 // ---------------------------------------------------------------------------
-await checkAsync('handler returns the syncNow report on success (empty rawInput)', async () => {
+// The input descriptor above must not change the bare invocation: `/model-sync`
+// on its own (rawInput '') is still one full syncNow round, never a subcommand.
+await checkAsync('bare /model-sync (empty rawInput) still runs syncNow after declaring input', async () => {
   // overlay mode with a patched catalog stub → one full round, deterministic report
   const { ctx, state, config } = createFakeContext({
     services: {
