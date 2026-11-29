@@ -5,7 +5,6 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.12.0] - 2026-11-29
-## [0.12.0] - 2026-11-29
 
 ### Fixed
 
@@ -14,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.11.1] - 2026-11-29
 
+### Fixed
 
 - **Desktop/web GUI clients can now pass arguments to `/model-sync`.** The command definition shipped no `input` descriptor, and the shared GUI client (`@deepseek-ai/dsh-client-ui-commands`) only claims the text after `/model-sync ` as command arguments when `input` is declared: without it `matchEnter` returns `undefined`, so a typed `/model-sync migrate plan` was sent to the model as an ordinary chat message and picking the command from the `/` menu could only run it bare — every subcommand (`migrate plan|apply|rollback|status`, `migrate-go`, `go|status`, `adopt go`) was unreachable in the GUI. The definition now declares `input: { hint: … }`; the host's `parseCommand` already passes the raw tail to the handler as `rawInput` and `normalizeDefinition` already validates `input`, so the plugin side is the whole fix and the handler is untouched. TUI clients ignore `input.hint` and keep parsing the whole line themselves; bare `/model-sync` still starts one sync round on Enter; attachments stay undeclared (refused by design). Regression-tested against both the fake registry and the real `@deepseek-ai/dsh-commands` registry (descriptor carries the hint).
 
