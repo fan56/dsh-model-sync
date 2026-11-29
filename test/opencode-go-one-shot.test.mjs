@@ -17,6 +17,7 @@ import {
 } from '../lib/index.js'
 import { GO_MIGRATION_STORE_SERVICE } from '../lib/opencode-go-migration.js'
 import { GO_OWNERSHIP_STORE_SERVICE } from '../lib/opencode-go-sync.js'
+import { GO_HOST_CATALOG_SERVICE } from '../lib/index.js'
 import {
   dropStaleTargets,
   formatStamp,
@@ -199,6 +200,12 @@ function createHarness({
   ownershipFaultOnKeyPrefix,
   credentialFault = false,
   /**
+   * 0.12.1: explicit host runtime catalog for the run. `null` exercises the
+   * fail-closed abort; an array overrides; the default covers the fixture ids
+   * plus the ids configured in the fixture patch (the host knows them there).
+   */
+  hostCatalogIds,
+  /**
    * Injected GO_MIGRATION_REF_WRITER_SERVICE (the host ctx seam the one-shot
    * calls for `--rewrite-refs`). Receives `(rewrite, patchPath)` — patchPath
    * is the current profile's patch file, so a test can simulate the host
@@ -282,6 +289,13 @@ function createHarness({
     },
     userQuestions: askHarness.service,
     [GO_MIGRATION_MUTEX_SERVICE]: () => false,
+    [GO_HOST_CATALOG_SERVICE]: hostCatalogIds !== undefined ? hostCatalogIds : [
+      ...new Set([
+        ...OFFICIAL.map((entry) => entry.id),
+        'custom-test-model', 'custom-other-model', 'custom-flow-model', 'custom-bad-model',
+        'hungerg-free', 'MiniMax-M2.7',
+      ]),
+    ].sort((a, b) => a.localeCompare(b)),
     ...(refWriter === undefined ? {} : { [GO_MIGRATION_REF_WRITER_SERVICE]: (rewrite) => refWriter(rewrite, currPatchPath) }),
   }
 
@@ -1128,7 +1142,9 @@ await check('e2e: approve migrates the current profile end to end', async () => 
     const question = h.ask.questions[0].questions[0]
     assert.equal(question.options[0].label, '执行迁移')
     assert.equal(question.options[1].label, '取消')
-    for (const needle of ['custom-test-model', 'opencode-go-msg', 'opencode-go-resp', '[curr]', h.patchPath, 'planHash']) {
+    // 0.12.x single-route topology: every desired id targets the chat route,
+    // so the dialog names opencode-go (the msg/resp slots are not created).
+    for (const needle of ['custom-test-model', 'opencode-go', '[curr]', h.patchPath, 'planHash', '宿主目录滞后']) {
       assert.ok(question.question.includes(needle), `question mentions ${needle}`)
     }
     // Managed-after notice is quoted VERBATIM in the question (informed
@@ -1136,20 +1152,21 @@ await check('e2e: approve migrates the current profile end to end', async () => 
     assert.ok(question.question.includes('[managed-after-migration] 以下模型将交由插件管理：'), 'managed-after header present')
     assert.ok(question.question.includes('官方下架时，这些模型会在满足「归属账本 + 现值哈希 + 无 override/pin」三闸门且连续 2 轮确认后自动从列表移除。'),
       'managed-after auto-removal notice present verbatim')
-    // Per-id action rows (not just +n/-n counts).
-    assert.ok(question.question.includes('+ 新增 → opencode-go-msg: qwen4-max'), 'per-id add row for msg')
-    assert.ok(question.question.includes('+ 新增 → opencode-go-resp: grok-4.7'), 'per-id add row for resp')
-    assert.ok(question.question.includes('+ 新增 → opencode-go: deepseek-v4.1-flash'), 'per-id add row for chat')
-    // Settings: stub upgraded in place, msg/resp created, others untouched.
+    // Per-id action rows (not just +n/-n counts) — one grouped row per route
+    // (0.12.x: a single managed route receives every desired id).
+    assert.ok(question.question.includes('+ 新增 → opencode-go: deepseek-v4.1-flash, grok-4.7, qwen4-max'),
+      'grouped per-id add row for the single route')
+    // Settings: the stub upgrades IN PLACE on the single route (0.12.x
+    // catalog-reuse: no api/baseURL is written, msg/resp slots are never
+    // created — every desired id lands on opencode-go).
     const chat = h.settings.state.get('opencode-go')
-    assert.equal(chat.api, 'openai-completions')
-    assert.equal(chat.baseURL, 'https://opencode.ai/inference/go/openai/v1')
-    assert.equal(chat.displayName, 'OpenCode Go')
+    assert.equal(chat.api, undefined, 'catalog-reuse: no api field written')
+    assert.equal(chat.baseURL, undefined, 'catalog-reuse: no baseURL field written')
     assert.equal(chat.apiKeyEnv, 'OPENCODE_GO_API_KEY')
     assert.ok(chat.models.some((m) => m.id === 'custom-test-model'), 'legacy id kept (conservative)')
     assert.ok(chat.models.some((m) => m.id === 'deepseek-v4.1-flash'), 'desired id added')
-    assert.ok(h.settings.state.get('opencode-go-msg'), 'msg slot created')
-    assert.ok(h.settings.state.get('opencode-go-resp'), 'resp slot created')
+    assert.equal(h.settings.state.get('opencode-go-msg'), undefined, 'single route: no msg slot')
+    assert.equal(h.settings.state.get('opencode-go-resp'), undefined, 'single route: no resp slot')
     assert.equal(h.settings.state.get('opencode-go-google'), undefined, 'no google slot')
     assert.deepEqual(
       h.settings.state.get('minimax-cn'),
@@ -1183,7 +1200,7 @@ await check('e2e: approve migrates the current profile end to end', async () => 
     const store = JSON.parse(readFileSync(h.storePath, 'utf8'))
     const fingerprint = fingerprintKey(KEY)
     assert.ok(store[`curr#opencode-go#${fingerprint}`], 'chat ledger entry')
-    assert.ok(store[`curr#opencode-go-msg#${fingerprint}`], 'msg ledger entry')
+    assert.equal(store[`curr#opencode-go-msg#${fingerprint}`], undefined, 'single route: no msg ledger entry')
     assert.ok(store['curr#migration:opencode-go'].appliedFingerprint, 'migration record with fingerprint')
     // Enabled flip through the host settings seam.
     assert.deepEqual(h.settings.updates, [{ ns: 'dsh-model-sync', patch: { opencode: { go: { enabled: true } } } }])
@@ -1323,7 +1340,7 @@ await check('e2e: --all-profiles migrates every stub profile with ONE confirmati
     const parsed = parsePatchDocument(otherAfter)
     assert.equal(parsed.ok, true)
     const providers = patchLlmPiAiProviders(parsed.root)
-    assert.equal(providers.providers['opencode-go'].api, 'openai-completions')
+    assert.equal(providers.providers['opencode-go'].api, undefined, 'catalog-reuse: api stripped on the migrated chat route')
     assert.ok(otherAfter.includes('# trailing comment must survive any rewrite.'), 'comments survive the file rewrite')
     assert.ok(otherAfter.includes('custom-other-model'), 'legacy ids kept')
     // Untouched profile stays byte-identical.
@@ -1509,9 +1526,8 @@ await check('e2e: --adopt --prune-user-extra lists deleted user-written ids one 
     assert.ok(question.question.includes('[managed-after-migration] 以下模型将交由插件管理：'))
     assert.ok(question.question.includes('官方下架时，这些模型会在满足「归属账本 + 现值哈希 + 无 override/pin」三闸门且连续 2 轮确认后自动从列表移除。'))
     // Per-id rows: every add and the deleted user-written id, individually.
-    assert.ok(question.question.includes('+ 新增 → opencode-go: deepseek-v4.1-flash'))
-    assert.ok(question.question.includes('+ 新增 → opencode-go-msg: qwen4-max'))
-    assert.ok(question.question.includes('+ 新增 → opencode-go-resp: grok-4.7'))
+    // 0.12.x: all adds land on the single managed route (one grouped row).
+    assert.ok(question.question.includes('+ 新增 → opencode-go: deepseek-v4.1-flash, grok-4.7, qwen4-max'))
     assert.ok(question.question.includes('删除 → opencode-go: custom-test-model（用户手写）'),
       'the pruned user-written id is listed individually with its kind')
     // And the migration really did delete it (the dialog matched the outcome).
@@ -1541,10 +1557,11 @@ await check('e2e: confirmation shows update rows (before→after), per-row reaso
     assert.ok(question.question.includes('"My Custom Flash" → "DeepSeek V4.1 Flash 1017"'), 'name before→after shown')
     // The summary line counts updates as 更新（不改写）.
     assert.ok(question.question.includes('更新（不改写）'), 'update counted separately from add/move')
-    // Add rows carry their plan reason.
-    assert.ok(question.question.includes('+ 新增 → opencode-go-msg: qwen4-max（desired id missing from its official route）'))
-    // Slot lines carry the route field values (api/baseURL, compact).
-    assert.ok(question.question.includes('chat→opencode-go (openai-completions, https://opencode.ai/inference/go/openai/v1)'))
+    // Add rows carry their plan reason (single grouped row on the managed route).
+    assert.ok(question.question.includes('+ 新增 → opencode-go: grok-4.7, qwen4-max（desired id missing from its official route）'))
+    // Slot lines carry the route field values (0.12.x catalog-reuse: fields
+    // are displayName + apiKeyEnv only — api/baseURL live in pi-ai's catalog).
+    assert.ok(question.question.includes('chat→opencode-go (OpenCode Go, OPENCODE_GO_API_KEY)'))
     // WITHOUT --rewrite-refs there is no rewrite preview section at all.
     assert.ok(!question.question.includes('【引用改写'), 'no rewrite section when refs are report-only')
     // And the update row did NOT overwrite the user value.
@@ -1940,3 +1957,65 @@ await check('staleness: a drifted or newly created models-store aborts with zero
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+// ---------------------------------------------------------------------------
+// 0.12.1 host-catalog fail-closed (incident migrate-go 20261129-114103)
+// ---------------------------------------------------------------------------
+
+await check('e2e: host runtime catalog unavailable → abort with ZERO writes and NO backups', async () => {
+  const h = createHarness({ hostCatalogIds: null })
+  try {
+    const patchBefore = readFileSync(h.patchPath, 'utf8')
+    const result = await h.invoke('migrate-go')
+    assert.equal(result.kind, 'error', result.text)
+    assert.match(result.text, /host-catalog-unavailable/)
+    assert.match(result.text, /零写入/)
+    assert.equal(h.ask.calls, 0, 'never reaches the confirmation')
+    assert.deepEqual(h.settings.mutations, [], 'zero settings writes')
+    assert.equal(readFileSync(h.patchPath, 'utf8'), patchBefore, 'patch untouched')
+    assert.equal(backupsIn(h.currDir, /^cordis\.patch\.yml\.bak\./).length, 0, 'abort happens BEFORE any backup')
+    assert.equal(backupsIn(h.home, /^models-store\.json\.bak\./).length, 0, 'no models-store backup either')
+  } finally {
+    h.dispose()
+  }
+})
+
+await check('e2e: host-catalog lag ids surface in the confirmation and the success report', async () => {
+  // beam-free is official but the (fake) host catalog does not know it —
+  // exactly the incident shape: it must NEVER be written.
+  const lagEntry = { ...OFFICIAL[0], id: 'beam-free' }
+  const h = createHarness({
+    hostCatalogIds: [
+      ...OFFICIAL.map((entry) => entry.id),
+      'custom-test-model', 'custom-other-model', 'custom-flow-model', 'custom-bad-model',
+      'hungerg-free', 'MiniMax-M2.7',
+    ],
+    // Re-inject official entries WITH the lag id (resolveEntries seam wins).
+    extraProfiles: {},
+  })
+  try {
+    // The harness's GO_MIGRATION_ENTRIES_SERVICE seam is fixed at creation; to
+    // add beam-free to the OFFICIAL listing we swap the service directly.
+    h.services[GO_MIGRATION_ENTRIES_SERVICE] = [...OFFICIAL, lagEntry]
+    const result = await h.invoke('migrate-go')
+    assert.equal(result.kind, 'success', result.text)
+    const question = h.ask.questions[0].questions[0]
+    assert.ok(question.question.includes('【宿主目录滞后'), 'the lag section is in the confirmation')
+    assert.ok(question.question.includes('beam-free'), 'the lag id is named')
+    assert.ok(question.question.includes('宿主升级后 sync 自动纳入') || question.question.includes('宿主升级后自动纳入'),
+      'the auto-include explanation is present')
+    assert.match(result.text, /host-catalog lag.*beam-free/s, 'the success report carries the lag line')
+    // The lag id never reached settings (the incident regression guard).
+    const chat = h.settings.state.get('opencode-go')
+    assert.equal(chat.models.some((m) => m.id === 'beam-free'), false, 'beam-free is never written')
+  } finally {
+    h.dispose()
+  }
+})
+
+// Failure accounting (the file historically exited 0 even with FAILs — fix).
+if (failed > 0) {
+  console.error(`\n${failed} test(s) failed, ${passed} passed`)
+  process.exit(1)
+}
+console.log(`\nAll ${passed} tests passed.`)

@@ -27,6 +27,7 @@ import {
   type GoPlanResult,
   type GoPlannedRoute,
 } from './opencode-go-planner.ts'
+import { HOST_CATALOG_PROVIDER } from './opencode-go-host-catalog.ts'
 import {
   profilesEqual,
   type Logger,
@@ -92,6 +93,16 @@ export interface GoWriterDeps {
   logger: Logger
   /** sha256(key) prefix from the source result; `-` when no key. */
   keyFingerprint: string
+  /**
+   * Host runtime catalog ids for opencode-go (0.12.1). `undefined` keeps the
+   * 0.12.0 writer behavior. With an array the writer (H5): removes
+   * deletion-candidates the host catalog does not know IMMEDIATELY (the
+   * double-round confirmation deadlocks when round 1's write-back is rejected
+   * wholesale and the counter can never persist), and refuses to write any
+   * route whose final models array still carries ids outside the catalog
+   * (fail-closed with an actionable message instead of a raw host rejection).
+   */
+  hostCatalogIds?: readonly string[]
   /** go.confirmRemovals; default 2 (schema min 2, design §6.2.6). */
   confirmRemovals?: number
   /**
@@ -130,8 +141,12 @@ export interface GoWriterDeps {
    * both succeeded, with the ledger-managed ids just committed. The callback
    * re-persists `appliedFingerprint` through the same store queue. Never called
    * for a failed write, a no-change round, or another writer's no-op success.
+   * H4/M2: the third argument marks a whole-section unset (the ledger key was
+   * deleted, not written) so the record update can DROP the route's
+   * `appliedManagedIds` key instead of persisting a phantom `[]` entry no
+   * ledger backs.
    */
-  onOwnWrite?: (route: string, managedIds: string[]) => Promise<void> | void
+  onOwnWrite?: (route: string, managedIds: string[], info?: { unset: boolean }) => Promise<void> | void
   /**
    * O1/C2: write-ahead journal store. When present together with `profileKey`,
    * each settings mutate is preceded by a journal slot recording the intended
@@ -400,10 +415,11 @@ async function recordOwnWrite(
   route: string,
   managedIds: string[],
   report: GoPlanReportEntry[],
+  unset = false,
 ): Promise<boolean> {
   if (deps.onOwnWrite === undefined) return true
   try {
-    await deps.onOwnWrite(route, managedIds)
+    await deps.onOwnWrite(route, managedIds, { unset })
     return true
   } catch (err) {
     if (isStoreLockTimeout(err)) {
@@ -418,9 +434,13 @@ async function recordOwnWrite(
       })
       return false
     }
-    // Settings + ledger already landed; a failed fingerprint write is healed at
-    // the next round (§14.7.4 fingerprint-healed), never a failed route. O1:
-    // still report it truthfully instead of leaving the record gap silent.
+    // Settings + ledger already landed; a failed fingerprint write is NOT a
+    // failed route. H4: this failure must reach recordOwnWrite (report +
+    // `false`) so the C2 write-ahead journal is KEPT and the next round's
+    // reconciliation re-commits the record — "fingerprint-healed" cannot cover
+    // it (it only fires on an identity match, and this write changed the
+    // identity). O1: still report it truthfully instead of leaving the record
+    // gap silent.
     deps.logger.warn('appliedFingerprint update failed for %s: %s', route, errorText(err))
     report.push({
       level: 'warn',
@@ -558,6 +578,12 @@ async function buildRouteOps(
   overrideStorer: GoOverrideStorer | undefined,
 ): Promise<RouteOps | undefined> {
   const data = rawRoute(desc, planned.route)
+  // M3: a planned whole-route unset with NO live section needs only the LEDGER
+  // delete — a settings unset of an absent section is a pointless mutate (and
+  // a revision bump). Return no ops; the caller's no-change path still deletes
+  // the ledger key via persistLedger's unset branch. Checked before any
+  // override-store read so the cleanup does zero pointless I/O.
+  if (planned.unset && data === undefined) return undefined
   const settingsOverrides = rawOverrides(desc, planned.route)
 
   // Settings key wins; store replay is the fallback (§6.2.4 store-first).
@@ -585,12 +611,18 @@ async function buildRouteOps(
         ops.push({ op: 'set', path: ['providers', planned.route, field], value: planned.fields[field] })
       }
     }
-    // Catalog-reuse: a route still carrying the 0.11.x `api`/`baseURL` fields
-    // gets them unset — with any `api` present the host leaves pi-ai's builtin
-    // catalog provider (and its x-opencode-session wrapping) behind.
+    // Catalog-reuse (H3 scope): only the BUILTIN catalog provider route
+    // ('opencode-go') may lose non-empty `api`/`baseURL` — the host reuses
+    // pi-ai's builtin catalog provider (and its x-opencode-session wrapping)
+    // for that id alone. A custom go.routes.chat name or any other route
+    // NEEDS api/baseURL to be servable, so they are preserved. Empty-string
+    // fields are broken values the host rejects outright and are stripped
+    // everywhere.
+    const stripCatalogReuse = planned.route === HOST_CATALOG_PROVIDER
     for (const field of GO_LEGACY_ROUTE_FIELDS) {
       const value = data?.[field]
-      if (value !== undefined && value !== '') {
+      if (value === undefined) continue
+      if (value === '' || stripCatalogReuse) {
         ops.push({ op: 'unset', path: ['providers', planned.route, field] })
       }
     }
@@ -649,6 +681,17 @@ export async function writeGoPlan(plan: GoPlanResult, deps: GoWriterDeps): Promi
     })
   }
 
+  // H2: whether the main (chat-slot) route's write landed healthy this round.
+  // Legacy route unsets are gated on it — the writer executes routes
+  // independently and the host validates route REMOVAL against no catalog, so
+  // a failed/conflicted main-route write followed by successful legacy unsets
+  // would silently lose the user's non-chat-protocol models.
+  const mainRouteReady = (): boolean => {
+    const rows = result.routes.filter((row) => row.slot === 'chat')
+    return rows.some((row) => row.status === 'wrote' || row.status === 'no-change')
+      && !rows.some((row) => row.status === 'failed' || row.status === 'conflict')
+  }
+
   const desc = settings === undefined ? undefined : findLlmDescriptor(settings)
   if (settings === undefined || desc === undefined) {
     for (const planned of plan.routes) {
@@ -671,6 +714,20 @@ export async function writeGoPlan(plan: GoPlanResult, deps: GoWriterDeps): Promi
   for (const planned of plan.routes) {
     if (planned.skip) {
       result.routes.push({ route: planned.route, slot: planned.slot, status: 'skipped', reason: 'planner-skip' })
+      continue
+    }
+
+    // H2: legacy teardown is gated on a healthy main-route write this round
+    // (see mainRouteReady above). No settings write, no ledger touch.
+    if (planned.unset && planned.slot !== 'chat' && !mainRouteReady()) {
+      result.routes.push({ route: planned.route, slot: planned.slot, status: 'skipped', reason: 'main-route-not-ready' })
+      report.push({
+        level: 'warn',
+        code: 'main-route-not-ready',
+        route: planned.route,
+        slot: planned.slot,
+        message: `legacy route ${planned.route} unset deferred: the main route write did not land this round; no teardown while the managed route is not healthy`,
+      })
       continue
     }
 
@@ -716,10 +773,32 @@ export async function writeGoPlan(plan: GoPlanResult, deps: GoWriterDeps): Promi
     // --- Double-round deletion confirmation (V5) ---------------------------
     // The planner flags a candidate after its three gates pass; only the
     // writer knows how many consecutive successful rounds have flagged it.
+    // H5: a candidate the HOST RUNTIME CATALOG does not know skips the counter
+    // entirely — the host rejects the whole models array on such an id, so
+    // round 1's write-back fails and the counter can never persist (a
+    // permanent write-failed loop). Removing it immediately is what restores
+    // writability; the id auto-returns when the host upgrades.
+    //
+    // P1-1 scope: that rejection exists only for the route reusing the builtin
+    // catalog (chat slot + the builtin provider id). A custom go.routes.chat
+    // name keeps its own api/baseURL and is never validated against the
+    // runtime catalog, so its deletions follow the normal two-round path.
+    const enforcesHostCatalog = planned.slot === 'chat' && planned.route === HOST_CATALOG_PROVIDER
+    const hostSet = enforcesHostCatalog && deps.hostCatalogIds !== undefined
+      ? new Set(deps.hostCatalogIds)
+      : undefined
     const missing: Record<string, number> = { ...(prior?.missing ?? {}) }
     const finalModels = [...planned.models]
     for (const candidate of candidates) {
       const id = candidate.id!
+      const hostUnknown = hostSet !== undefined && !hostSet.has(id)
+      if (hostUnknown) {
+        // Confirmed immediately: let the planner's exclusion stand — delete.
+        delete missing[id]
+        candidate.code = 'deleted'
+        candidate.message = `model ${id} removed immediately: the host runtime catalog does not know it (its presence would make the host reject every mutate); it auto-returns after the host upgrades`
+        continue
+      }
       const seen = missing[id] ?? 0
       if (seen + 1 < confirmRemovals) {
         // Round 1 of 2 (or earlier for a larger threshold): keep the model.
@@ -745,6 +824,27 @@ export async function writeGoPlan(plan: GoPlanResult, deps: GoWriterDeps): Promi
       if (missing[id] !== undefined) delete missing[id]
     }
     const sortedFinal = sortedModels(finalModels)
+
+    // H5 (fail-closed): refuse the route write when the FINAL models array
+    // would still carry ids the host runtime catalog does not know — the host
+    // rejects the whole mutate, so writing is guaranteed to fail while
+    // pretending otherwise. Zero writes for this route; the report names the
+    // ids and both actionable exits.
+    if (hostSet !== undefined && !planned.unset) {
+      const unknownIds = sortedFinal.filter((model) => !hostSet.has(model.id)).map((model) => model.id)
+      if (unknownIds.length > 0) {
+        result.routes.push({ route: planned.route, slot: planned.slot, status: 'failed', reason: 'host-catalog-unknown-models' })
+        result.failedRoutes.push({ route: planned.route, reason: 'host-catalog-unknown-models' })
+        report.push({
+          level: 'error',
+          code: 'host-catalog-unknown-models',
+          route: planned.route,
+          slot: planned.slot,
+          message: `route ${planned.route} not written: ${unknownIds.join(', ')} are not in the host runtime catalog and the host would reject the whole mutate — keep them on a custom route (with api/baseURL) or wait for the host upgrade; zero settings writes for this route`,
+        })
+        continue
+      }
+    }
 
     // --- Ledger to persist if this route's write succeeds ------------------
     const nextManaged: Record<string, GoManagedModel> = { ...(plan.nextOwnership[key]?.managed ?? {}) }
@@ -1076,7 +1176,7 @@ export async function writeGoPlan(plan: GoPlanResult, deps: GoWriterDeps): Promi
     }
     if (commit.committed) {
       const recordPersisted = await recordOwnWrite(
-        deps, planned.route, planned.unset ? [] : Object.keys(nextEntry.managed).sort(), report,
+        deps, planned.route, planned.unset ? [] : Object.keys(nextEntry.managed).sort(), report, planned.unset,
       )
       // C2: only a fully accounted write (settings + ledger + record) closes the
       // journal. A failed record persist (S1b) keeps it so the next round's

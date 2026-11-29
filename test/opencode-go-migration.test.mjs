@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict'
 import {
   appliedFingerprintOf,
+  createFileMigrationStateStore,
   fingerprintGoIdentity,
   fingerprintSection,
   readGoProviderSections,
@@ -26,6 +27,17 @@ const check = (name, fn) => {
   } catch (error) {
     failed += 1
     console.error(`FAIL ${name}: ${error.message}`)
+  }
+}
+// Async twin: awaited at top level so the counters are final before the summary.
+const checkAsync = async (name, fn) => {
+  try {
+    await fn()
+    passed += 1
+    console.log(`PASS ${name}`)
+  } catch (error) {
+    failed += 1
+    console.error(`FAIL ${name}: ${error.stack ?? error.message}`)
   }
 }
 
@@ -230,6 +242,68 @@ check('self-heal: identity match with stale appliedFingerprint marks fingerprint
   )
   assert.equal(editedIdentity.fingerprintHealed, false, 'identity drift is not a heal case')
   assert.equal(editedIdentity.state, 'drifted')
+})
+
+// ---------------------------------------------------------------------------
+// P2-② / P2-③: degenerate identity guard + readStrict throw contract
+// ---------------------------------------------------------------------------
+
+check('P2-②: an EMPTY appliedIdentityRoutes never reads as applied (constant sha256(\'{}\') cannot match)', () => {
+  // The penetration shape: a record carrying `appliedIdentityRoutes: []`
+  // hashes every config to the same constant. An UNMIGRATED legacy-inline
+  // config must NOT be judged applied through it.
+  const unmigrated = desc({ 'opencode-go': { api: 'openai-completions', models: [{ id: 'legacy' }] } })
+  const degenerate = { appliedIdentity: fingerprintGoIdentity(undefined, []), appliedIdentityRoutes: [] }
+  assert.notEqual(migrationStateOf(readGoProviderSections(unmigrated), degenerate), 'applied',
+    'constant-match must not close the gate over an unmigrated config')
+  // A valid record (non-empty route set) still short-circuits to applied/drifted.
+  const sections = { 'opencode-go': { apiKeyEnv: 'K' } }
+  const identity = fingerprintGoIdentity(sections, ['opencode-go'])
+  assert.equal(migrationStateOf(sections, { appliedIdentity: identity, appliedIdentityRoutes: ['opencode-go'] }), 'applied')
+  assert.equal(migrationStateOf(sections, { appliedIdentity: 'different', appliedIdentityRoutes: ['opencode-go'] }), 'drifted')
+})
+
+check('P2-② (agy final): a degenerate record never raises fingerprintHealed (no self-heal write-back)', () => {
+  // The shape that used to fire the §14.7.4 heal (index.ts persists
+  // `expectedFingerprint` when the flag is set): the constant `sha256('{}')`
+  // identity trivially equals the recomputed identity over ANY config, and a
+  // stale appliedFingerprint makes the mismatch true — without the
+  // valid-identity gate, status would "heal" garbage onto the record.
+  const degenerate = {
+    appliedIdentity: fingerprintGoIdentity(undefined, []),
+    appliedIdentityRoutes: [],
+    appliedFingerprint: 'stale-from-crashed-fingerprint-write',
+  }
+  const healed = migrationStatusOf(
+    desc({ 'opencode-go': { api: 'openai-completions', models: [{ id: 'legacy' }] } }),
+    degenerate,
+  )
+  assert.equal(healed.fingerprintHealed, false, 'degenerate identity must not trigger the self-heal write-back')
+  assert.notEqual(healed.state, 'applied', 'and the state detector agrees it is not applied')
+  // The LEGIT heal path is untouched: a real record (non-empty route set,
+  // identity matches, full fingerprint stale) still reports fingerprintHealed.
+  const sections = { 'opencode-go': { apiKeyEnv: 'K' } }
+  const realIdentity = fingerprintGoIdentity(sections, ['opencode-go'])
+  const staleFingerprint = appliedFingerprintOf(realIdentity, {}) + 'stale'
+  const legit = migrationStatusOf(
+    desc({ 'opencode-go': { apiKeyEnv: 'K' } }),
+    { appliedIdentity: realIdentity, appliedIdentityRoutes: ['opencode-go'], appliedFingerprint: staleFingerprint },
+    undefined, {},
+  )
+  assert.equal(legit.state, 'applied')
+  assert.equal(legit.fingerprintHealed, true, 'real stale-fingerprint records still self-heal')
+})
+
+await checkAsync('P2-③: readRaw throw → read() swallows to undefined, readStrict() rethrows (H4 write path)', async () => {
+  const boom = new Error('models-store.json unreadable (seam)')
+  const store = createFileMigrationStateStore({
+    async readRaw() { throw boom },
+    async writeRaw() { throw new Error('not expected in this test') },
+    async listRawKeys() { return [] },
+  }, 'P')
+  assert.equal(await store.read(), undefined, 'non-strict read degrades to no-record')
+  await assert.rejects(() => store.readStrict(), (err) => err === boom,
+    'strict read surfaces the store error to write paths')
 })
 
 if (failed > 0) {

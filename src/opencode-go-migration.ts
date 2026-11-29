@@ -133,6 +133,15 @@ export function unclaimedRecordState(
 /** Migration record seam. `write` / `legacyKeys` are optional so read-only test stores keep working. */
 export interface MigrationStateStore {
   read(): Promise<MigrationRecord | undefined>
+  /**
+   * H4: strict read for write paths — `undefined` ONLY when the slot does not
+   * exist; a store error is THROWN so the caller (onOwnWrite /
+   * loadMigrationStatus({strict:true})) can fail closed instead of mistaking
+   * an unreadable record for "no prior record" and overwriting a live
+   * MigrationRecord (backup/planHash/movedIds would be lost). The plain
+   * `read()` keeps its tolerant read-only semantics for status/plan paths.
+   */
+  readStrict?(): Promise<MigrationRecord | undefined>
   /** Queue-serialized atomic slot replacement (same models-store queue as the ledger). */
   write?(record: MigrationRecord): Promise<void>
   /** Advisory: unscoped legacy keys found in the shared store (reported, never claimed). */
@@ -294,6 +303,86 @@ export function appliedFingerprintFieldsOf(
   return { identity, appliedFingerprint: appliedFingerprintOf(identity, managedIds) }
 }
 
+/** Inputs to `ownWriteRecordUpdate` — everything the go writer knows post-write. */
+export interface OwnWriteRecordInput {
+  /** The migration record read BEFORE this update (strict read; may be undefined). */
+  record: MigrationRecord | undefined
+  /** Live llm-pi-ai descriptor (or raw providers map) read AFTER the settings write. */
+  source: SettingsDescriptor | Record<string, unknown> | undefined
+  /** Configured go route ids (the identity comparison universe). */
+  routes: readonly string[]
+  /** The route this write landed on. */
+  route: string
+  /** Ledger-managed ids just committed for this route (sorted by the writer). */
+  managedIds: readonly string[]
+  /** True when this write was a whole-section unset (the ledger key was deleted). */
+  unset?: boolean
+}
+
+/**
+ * The ONE post-own-write migration record update — extracted from index.ts so
+ * tests (H2: the 0.11.x four-route convergence) drive the exact code the
+ * plugin runs. Semantics:
+ *   - `appliedIdentityRoutes` shrinks to the routes still PRESENT in settings
+ *     (0.12.0 catalog-reuse unsets the legacy protocol routes; keeping them in
+ *     the identity set would make every later read look like drift) — with the
+ *     just-written route always included (M2: prevents the degenerate
+ *     constant `sha256('{}')` identity when every section is gone).
+ *   - `appliedManagedIds[route]` is SET for a normal write and DELETED for an
+ *     unset (M2: the ledger key was deleted — a persisted `[]` entry no ledger
+ *     backs makes the stored fingerprint disagree with every status read and
+ *     costs a fingerprint-healed round).
+ *   - `appliedIdentity` / `appliedFingerprint` are recomputed from the live
+ *     sections + the updated managed-id map, so the persisted record always
+ *     matches what `migrationStatusOf` recomputes (no phantom heal).
+ * Pure: returns the next record; the caller persists it.
+ */
+export function ownWriteRecordUpdate(input: OwnWriteRecordInput): MigrationRecord {
+  const sections = readGoProviderSections(input.source, input.routes) ?? {}
+  const presentRoutes = Object.keys(sections)
+  const prior = input.record ?? {}
+  // The just-written route joins the identity set ONLY on a real write. An
+  // unset drops it together with its section: identity and fingerprint are
+  // always recomputed from the SAME list the status read will use, so the
+  // degenerate empty-set hash (`sha256('{}')`) can only ever arise on BOTH
+  // sides simultaneously — never as a one-sided drift.
+  const includeRoute = input.unset !== true
+  const identityRoutes = [...new Set([
+    ...(prior.appliedIdentityRoutes ?? presentRoutes).filter((candidate) =>
+      presentRoutes.includes(candidate) || (includeRoute && candidate === input.route)),
+    ...(includeRoute ? [input.route] : []),
+  ])]
+  const appliedManagedIds: Record<string, string[]> = { ...(prior.appliedManagedIds ?? {}) }
+  if (input.unset === true) delete appliedManagedIds[input.route]
+  else appliedManagedIds[input.route] = [...input.managedIds].sort((a, b) => a.localeCompare(b))
+  // P2-②: an EMPTY identity route set means "no verifiable applied identity".
+  // Persisting `appliedIdentityRoutes: []` (+ the constant `sha256('{}')`
+  // identity it hashes to) would make ANY later config — including an
+  // unmigrated legacy-inline one — constant-match and read as `applied`
+  // (migration-gate penetration). Drop the applied-state fields instead: the
+  // record keeps everything else and state detection falls back to the
+  // closed-gate legacy path. `migrationStateOf` carries the matching
+  // read-side guard, so an old record that already carries `[]` cannot
+  // penetrate either.
+  if (identityRoutes.length === 0) {
+    const rest = { ...prior, appliedManagedIds }
+    delete rest.appliedIdentity
+    delete rest.appliedIdentityRoutes
+    delete rest.appliedFingerprint
+    return rest
+  }
+  const { identity, appliedFingerprint } = appliedFingerprintFieldsOf(
+    sections, { appliedIdentityRoutes: identityRoutes }, appliedManagedIds,
+  )
+  return {
+    ...prior,
+    appliedIdentity: identity,
+    appliedIdentityRoutes: identityRoutes,
+    appliedManagedIds,
+    appliedFingerprint,
+  }
+}
+
 /**
  * Ledger ids for exactly the routes that HAVE a ledger entry. This is the
  * managed-id half of the shared fingerprint convention above: no entry means
@@ -339,8 +428,15 @@ export function migrationStateOf(
   if (sections === undefined || Object.keys(sections).length === 0) return 'absent'
   const fingerprint = fingerprintSection(sections)
   if (record?.appliedIdentity !== undefined) {
-    return fingerprintGoIdentity(sections, record.appliedIdentityRoutes) === record.appliedIdentity
-      ? 'applied' : 'drifted'
+    // P2-②: an explicit EMPTY appliedIdentityRoutes hashes every config to the
+    // same constant (`sha256('{}')`), so it must never count as a valid
+    // applied identity — treat it as absent and fall through to the legacy
+    // fingerprint comparison (which can only match the truly applied bytes).
+    const identityRoutes = record.appliedIdentityRoutes
+    if (identityRoutes === undefined || identityRoutes.length > 0) {
+      return fingerprintGoIdentity(sections, identityRoutes) === record.appliedIdentity
+        ? 'applied' : 'drifted'
+    }
   }
   // Backward compatibility with the pre-§14.7.4 full-section fingerprint.
   if (record?.appliedFingerprint !== undefined && fingerprint === record.appliedFingerprint) return 'applied'
@@ -383,7 +479,16 @@ export function migrationStatusOf(
     appliedFingerprint: record?.appliedFingerprint,
     legacyFingerprint: record?.legacyFingerprint,
     applying: record?.applying === true,
+    // P2-② (agy final): a degenerate record (`appliedIdentityRoutes: []`,
+    // constant `sha256('{}')` identity) constant-matches ANY config, so the
+    // raw identity equality below is trivially true — gating `fingerprintHealed`
+    // on the same valid-identity condition `migrationStateOf` uses keeps the
+    // §14.7.4 self-heal write-back (index.ts persists `expectedFingerprint`
+    // when this flag fires) away from records no state detector reads as
+    // applied. `undefined` routes stay valid (pre-identity-list records fall
+    // back to the routes present in settings).
     fingerprintHealed: record?.appliedIdentity !== undefined
+      && (record.appliedIdentityRoutes === undefined || record.appliedIdentityRoutes.length > 0)
       && identity === record.appliedIdentity
       && record.appliedFingerprint !== expectedFingerprint,
     expectedFingerprint,
@@ -505,6 +610,15 @@ export function createFileMigrationStateStore(
       if (!isRecord(raw)) return undefined
       // Read-side ownership check (B1): never adopt a record stamped for a
       // different profile, and never claim an unstamped legacy record.
+      if (profileKey !== undefined && raw.profileKey !== profileKey) return undefined
+      return raw as unknown as MigrationRecord
+    },
+    // H4: write paths must see store errors, never "no prior record". Only a
+    // genuinely absent slot (or a foreign stamp, which is an ownership
+    // verdict — not an error) reads as undefined here.
+    async readStrict(): Promise<MigrationRecord | undefined> {
+      const raw = await accessor.readRaw(slot)
+      if (!isRecord(raw)) return undefined
       if (profileKey !== undefined && raw.profileKey !== profileKey) return undefined
       return raw as unknown as MigrationRecord
     },

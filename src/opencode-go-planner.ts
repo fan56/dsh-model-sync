@@ -20,6 +20,7 @@ import { createHash } from 'node:crypto'
 import type { SettingsModelProfile } from './translate.ts'
 import type { GoModelRecord } from './opencode-go-source.ts'
 import { deriveKeyRef } from './route-credential.ts'
+import { HOST_CATALOG_PROVIDER } from './opencode-go-host-catalog.ts'
 import {
   GO_SLOT_ROUTES,
   type GoRouteSlot,
@@ -152,6 +153,12 @@ export interface GoRouteState {
   models: readonly SettingsModelProfile[]
   /** Ids covered by a non-empty modelOverrides key on this route. */
   overrideIds?: readonly string[]
+  /**
+   * M1: section keys outside the plugin's known field set (headers, custom
+   * user fields, …). A legacy route carrying any of these holds user content
+   * the whole-route unset would destroy, so it is never "fully managed".
+   */
+  unknownKeys?: readonly string[]
 }
 
 // ---------------------------------------------------------------------------
@@ -213,6 +220,14 @@ export interface GoPlannerOptions {
   /** sha256(key) first 16 hex from the source result; '-' when no key. */
   keyFingerprint: string
   entries: readonly GoModelRecord[]
+  /**
+   * Host runtime catalog ids for opencode-go (0.12.1). `undefined` keeps the
+   * 0.12.0 behavior (every official entry is desired); an array intersects the
+   * desired set with it — ids the host catalog does not know are NOT written
+   * (they would make the host reject the whole mutate, fail-closed) and are
+   * reported as a single `needs-host-catalog` info line instead.
+   */
+  hostCatalogIds?: readonly string[]
   /** Current state of the go routes, keyed by route id. */
   currentRoutes: Readonly<Record<string, GoRouteState>>
   ownership: GoOwnershipLedger
@@ -302,8 +317,39 @@ export function planGoRoutes(options: GoPlannerOptions): GoPlanResult {
   const desiredByRoute: Record<string, SettingsModelProfile[]> = {}
 
   const entryById = new Map(options.entries.map((entry) => [entry.id, entry]))
-  // Single-route desired set: every official entry, in stable id order.
-  const desiredIds = [...entryById.keys()].sort((a, b) => a.localeCompare(b))
+  // 0.12.1 catalog-intersection: ids the host runtime catalog does not know
+  // are NEVER desired — the host validates every route model id against its
+  // in-memory pi-ai catalog and rejects the whole mutate on one unknown id
+  // (fail-closed; incident migrate-go 20261129-114103: beam-free). The full
+  // official entry set stays in `entryById` for mapping/reports; the filtered
+  // ids are surfaced as one `needs-host-catalog` info line.
+  //
+  // P1-1 scope: that validation exists ONLY for the route that reuses the
+  // builtin catalog — the one NAMED after the catalog provider id
+  // (`go.routes.chat === 'opencode-go'`, the default). A custom go.routes.chat
+  // name keeps its own api/baseURL (it does not reuse any catalog), so the
+  // host never validates its ids against the runtime catalog: the whole
+  // restriction (filter, lag report, kept-host-unknown warnings) is off for it.
+  const hostSet = options.hostCatalogIds === undefined || routes.chat !== HOST_CATALOG_PROVIDER
+    ? undefined
+    : new Set(options.hostCatalogIds)
+  const lagIds = hostSet === undefined
+    ? []
+    : options.entries.map((entry) => entry.id).filter((id) => !hostSet.has(id)).sort((a, b) => a.localeCompare(b))
+  if (lagIds.length > 0) {
+    report.push({
+      level: 'info',
+      code: 'needs-host-catalog',
+      route: routes.chat,
+      slot: 'chat',
+      message: `host catalog lag: ${lagIds.join(', ')} not written — 官方 listing 有、宿主内置目录没有（宿主侧滞后，非本插件问题）；宿主升级后 sync 自动纳入`,
+    })
+  }
+  // Single-route desired set: every official entry the host catalog knows, in
+  // stable id order (0.12.0 behavior when no host catalog was supplied).
+  const desiredIds = [...entryById.keys()]
+    .filter((id) => hostSet === undefined || hostSet.has(id))
+    .sort((a, b) => a.localeCompare(b))
 
   // --- The single managed route (chat slot) --------------------------------
   const managedSlot: GoRouteSlot = 'chat'
@@ -313,6 +359,9 @@ export function planGoRoutes(options: GoPlannerOptions): GoPlanResult {
   const owned = options.ownership[ledgerKey]
   const fields = planGoRouteFields(options.entries, ref)
   desiredByRoute[managedRoute] = []
+  // H2: the main route's field conflict, hoisted so the legacy cleanup below
+  // can defer while the managed route is not writable.
+  let conflictOnMainRoute: GoRouteConflict | undefined
 
   if (desiredIds.length === 0) {
     const currentModels = current?.models ?? []
@@ -326,6 +375,7 @@ export function planGoRoutes(options: GoPlannerOptions): GoPlanResult {
     const conflict = detectConflict(managedSlot, managedRoute, fields, current)
     if (conflict !== undefined) {
       conflicts.push(conflict)
+      conflictOnMainRoute = conflict
       report.push({
         level: 'error',
         code: 'route-conflict',
@@ -343,9 +393,14 @@ export function planGoRoutes(options: GoPlannerOptions): GoPlanResult {
 
       // Catalog-reuse strip notice: a route still carrying the old 0.11.x
       // `api`/`baseURL` fields gets them unset this round (the writer emits
-      // the ops; this line explains why in the report).
-      if (current !== undefined && current.exists
-        && GO_LEGACY_ROUTE_FIELDS.some((field) => current[field] !== undefined && current[field] !== '')) {
+      // the ops; this line explains why in the report). H3 scope: only the
+      // builtin catalog provider route may lose api/baseURL — catalog-reuse
+      // only exists for it. A custom go.routes.chat name (or a kept legacy
+      // custom route) NEEDS api/baseURL to be servable, so it is never
+      // stripped (empty-string fields are still garbage the host rejects and
+      // are stripped unconditionally by the writer).
+      if (managedRoute === HOST_CATALOG_PROVIDER && current !== undefined && current.exists
+        && GO_LEGACY_ROUTE_FIELDS.some((field) => current[field] !== undefined)) {
         report.push({
           level: 'info',
           code: 'legacy-fields-strip',
@@ -359,6 +414,22 @@ export function planGoRoutes(options: GoPlannerOptions): GoPlanResult {
       const managed = owned?.managed ?? {}
       const nextManaged: Record<string, GoManagedModel> = {}
       const kept: SettingsModelProfile[] = []
+      // H5: a KEPT id the host catalog does not know poisons every future
+      // mutate of this route (the host rejects the whole models array). The
+      // plan never removes user content on its own, so it warns instead — the
+      // actionable exits are a custom route (with api/baseURL) or the host
+      // upgrade.
+      const warnKeptHostUnknown = (id: string): void => {
+        if (hostSet === undefined || hostSet.has(id)) return
+        report.push({
+          level: 'warn',
+          code: 'kept-host-unknown',
+          route: managedRoute,
+          slot: managedSlot,
+          id,
+          message: `model ${id} kept but not in the host runtime catalog — 宿主可能拒绝本路由的全部写入；请迁移到带 api/baseURL 的自定义路由或等待宿主升级`,
+        })
+      }
 
       for (const model of currentModels) {
         const id = model.id
@@ -387,6 +458,7 @@ export function planGoRoutes(options: GoPlannerOptions): GoPlanResult {
               id,
               message: record !== undefined ? `model ${id} was modified; kept user value` : `model ${id} is user-owned; kept`,
             })
+            warnKeptHostUnknown(id)
           }
           continue
         }
@@ -406,6 +478,7 @@ export function planGoRoutes(options: GoPlannerOptions): GoPlanResult {
               ? 'kept-override'
               : 'kept-pinned'
         report.push({ level: 'info', code, route: managedRoute, slot: managedSlot, id, message: `model ${id} kept (${code}); not removed` })
+        warnKeptHostUnknown(id)
       }
 
       // New desired ids (absent from settings) are added and claimed.
@@ -434,7 +507,22 @@ export function planGoRoutes(options: GoPlannerOptions): GoPlanResult {
   // --- Legacy protocol routes: cleanup plan ---------------------------------
   // Only on a healthy payload: an anomalous empty listing must not trigger
   // route teardown on top of the upstream anomaly.
-  if (desiredIds.length > 0) {
+  // H2: also NOT while the main route has a field conflict — the writer
+  // executes routes independently, and a failed/skipped main-route write must
+  // never be followed by legacy unsets (the host validates route REMOVAL
+  // against no catalog, so the unsets would succeed and the user's
+  // non-chat-protocol models would be gone with the main route unwritten).
+  const conflictDeferred = conflictOnMainRoute !== undefined && desiredIds.length > 0
+  if (conflictDeferred) {
+    report.push({
+      level: 'warn',
+      code: 'legacy-cleanup-deferred',
+      route: managedRoute,
+      slot: managedSlot,
+      message: `main route ${managedRoute} has a field conflict; legacy route cleanup is deferred to the round that fixes it (H2: never unset legacy routes while the managed route write is not healthy)`,
+    })
+  }
+  if (desiredIds.length > 0 && conflictOnMainRoute === undefined) {
     for (const slot of ['msg', 'resp', 'google'] as const) {
       const route = routes[slot]
       const routeCurrent = options.currentRoutes[route]
@@ -446,13 +534,25 @@ export function planGoRoutes(options: GoPlannerOptions): GoPlanResult {
       const currentModels = routeCurrent?.models ?? []
       const managed = legacyOwned?.managed ?? {}
       // Fully managed = the plugin owns every model present (an empty route
-      // with a ledger entry counts: it was emptied by a previous round) and
-      // the recorded ownership fields match this plan.
+      // with a ledger entry counts: it was emptied by a previous round), the
+      // recorded ownership fields match this plan, AND the section carries no
+      // user content the whole-route unset would destroy (M1): no
+      // modelOverrides, no pinned ids, no renamed-away apiKeyEnv, no unknown
+      // fields (headers, custom keys).
+      const overrideIds = routeCurrent?.overrideIds ?? []
+      const unknownKeys = routeCurrent?.unknownKeys ?? []
+      const liveApiKeyEnv = routeCurrent?.apiKeyEnv
+      const apiKeyEnvUserTouched = liveApiKeyEnv !== undefined
+        && liveApiKeyEnv !== '' && liveApiKeyEnv !== legacyFields.apiKeyEnv
       const fullyManaged = legacyOwned !== undefined
         && currentModels.every((model) => {
           const record = managed[model.id]
           return record !== undefined && record.hash === profileHash(model)
         })
+        && currentModels.every((model) => !pinned.has(model.id))
+        && overrideIds.length === 0
+        && unknownKeys.length === 0
+        && !apiKeyEnvUserTouched
         && ownedFieldsMatch(legacyOwned, legacyFields)
       if (fullyManaged) {
         plannedRoutes.push({ slot, route, fields: legacyFields, models: [], unset: true, skip: false })
@@ -461,8 +561,18 @@ export function planGoRoutes(options: GoPlannerOptions): GoPlanResult {
         delete nextOwnership[legacyLedgerKey]
       } else {
         plannedRoutes.push({ slot, route, fields: legacyFields, models: [...currentModels], unset: false, skip: true })
-        if (currentModels.length > 0) {
-          report.push({ level: 'warn', code: 'legacy-route-kept', route, slot, message: `legacy route ${route} holds user content; kept as-is (superseded by the single managed route)` })
+        const userContent: string[] = []
+        if (currentModels.length > 0) userContent.push(`${currentModels.length} model(s)`)
+        if (overrideIds.length > 0) userContent.push(`modelOverrides: ${overrideIds.join(', ')}`)
+        if (unknownKeys.length > 0) userContent.push(`custom fields: ${unknownKeys.join(', ')}`)
+        if (apiKeyEnvUserTouched) userContent.push(`apiKeyEnv: ${liveApiKeyEnv}`)
+        // P3: when pinned ids are the ONLY reason the route stays, say so —
+        // otherwise the keep looks unexplained (the fully-managed unset gates
+        // would have passed without them).
+        const pinnedKept = currentModels.filter((model) => pinned.has(model.id)).map((model) => model.id)
+        if (pinnedKept.length > 0) userContent.push(`pinned: ${pinnedKept.join(', ')}`)
+        if (userContent.length > 0) {
+          report.push({ level: 'warn', code: 'legacy-route-kept', route, slot, message: `legacy route ${route} holds user content (${userContent.join('; ')}); kept as-is (superseded by the single managed route)` })
         }
       }
     }

@@ -17,7 +17,7 @@ import { readFile, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readFileSync } from 'node:fs'
-import { apply, GO_MIGRATION_ENTRIES_SERVICE } from '../lib/index.js'
+import { apply, GO_HOST_CATALOG_SERVICE, GO_MIGRATION_ENTRIES_SERVICE } from '../lib/index.js'
 import { fingerprintSection } from '../lib/opencode-go-migration.js'
 import { createFileMigrationStateStore, GO_MIGRATION_STORE_KEY } from '../lib/opencode-go-migration.js'
 import { createFileOwnershipStore } from '../lib/opencode-go-store.js'
@@ -149,6 +149,17 @@ function makeProfile(accessor, profileKey, initialRoutes) {
       })) }) }
     },
     [GO_MIGRATION_ENTRIES_SERVICE]: OFFICIAL,
+    // 0.12.1: fake host catalog = official fixture ∪ configured ids
+    // (LEGACY_CHAT's custom-test-model lives on a catalog-knowing host here).
+    [GO_HOST_CATALOG_SERVICE]: [
+      ...new Set([
+        ...OFFICIAL.map((entry) => entry.id),
+        ...Object.values(initialRoutes).flatMap((section) =>
+          section !== null && typeof section === 'object' && Array.isArray(section.models)
+            ? section.models.map((model) => model?.id).filter((id) => typeof id === 'string')
+            : []),
+      ]),
+    ].sort((a, b) => a.localeCompare(b)),
     [GO_SCHEDULER_TIMERS_SERVICE]: {
       setTimeout(fn, ms) { const handle = { fn, ms }; timers.push(handle); return handle },
       clearTimeout(handle) { const i = timers.indexOf(handle); if (i >= 0) timers.splice(i, 1) },

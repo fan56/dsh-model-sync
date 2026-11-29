@@ -59,6 +59,16 @@ export interface GoRoundDeps {
   overrideStorer?: GoOverrideStorer
   logger: Logger
   config: GoSyncRuntimeConfig
+  /**
+   * Host runtime catalog ids for opencode-go (0.12.1). An ARRAY intersects the
+   * desired set with it (ids the host catalog does not know are reported as
+   * `needs-host-catalog`, never written). `null` FAILS THE ROUND CLOSED —
+   * zero writes — because writing the unverified full listing is exactly how
+   * 0.12.0 got the whole mutate rejected by the host. `undefined` (pure unit
+   * callers only; production always supplies one of the two) keeps the 0.12.0
+   * behavior.
+   */
+  hostCatalogIds?: readonly string[] | null
   /** Resolved credential VALUE; undefined/empty means no request and no write (V4). */
   apiKey?: string
   /** Injectable network; production falls back to the global fetch in the source. */
@@ -81,8 +91,9 @@ export interface GoRoundDeps {
    * `canWrite-unavailable` and skips the route (fail closed).
    */
   reloadMigration?: () => Promise<MigrationStatus>
-  /** §14.7.4: forward the post-own-write managed ids to the record persister. */
-  onOwnWrite?: (route: string, managedIds: string[]) => Promise<void>
+  /** §14.7.4: forward the post-own-write managed ids to the record persister.
+   *  The third argument marks a whole-section unset (ledger key deleted). */
+  onOwnWrite?: (route: string, managedIds: string[], info?: { unset: boolean }) => Promise<void>
   /**
    * O1/C2: file-backed write-ahead journal store. With `profileKey` and
    * `keyFingerprint`, the round reconciles surviving journals BEFORE the
@@ -110,6 +121,9 @@ export type GoRoundReason =
   | 'aborted'
   | 'migration-gate'
   | 'settings-changed-during-sync'
+  // 0.12.1: the host runtime catalog could not be read — fail closed, zero
+  // writes (never write an unverified listing the host may reject wholesale).
+  | 'host-catalog-unavailable'
   // O1-minimal: one or more routes had failedRoutes (including the truthful
   // "settings written but not recorded" case). The command surface reports
   // kind:'error' for it, not a clean success.
@@ -154,6 +168,12 @@ function readRouteState(desc: SettingsDescriptor | undefined, route: string): Go
     const value = data[field]
     if (typeof value === 'string') state[field] = value
   }
+  // M1: keys outside the plugin's known field set are user content (headers,
+  // custom config) — a whole-route unset would destroy them, so the planner's
+  // fully-managed verdict never fires while any exist.
+  const knownFields = new Set(['api', 'baseURL', 'displayName', 'apiKeyEnv', 'models', 'modelOverrides'])
+  const unknownKeys = Object.keys(data).filter((key) => !knownFields.has(key))
+  if (unknownKeys.length > 0) state.unknownKeys = unknownKeys
   return state
 }
 
@@ -327,6 +347,22 @@ export async function runGoSyncRound(deps: GoRoundDeps): Promise<GoSyncRoundResu
     })
   }
 
+  // 0.12.1: fail-closed BEFORE the source fetch (zero side effects, same spirit
+  // as the migration gate short-circuit above). Without the host runtime
+  // catalog there is no servable write: the 0.12.0 full-listing write is what
+  // got rejected by the host in the first place.
+  if (deps.hostCatalogIds === null) {
+    return withJournal({
+      ok: false,
+      reason: 'host-catalog-unavailable',
+      text: [
+        'opencode-go: host runtime catalog unavailable — 本轮 fail-closed 中止，零写入、零请求。',
+        '  宿主 llm 服务的 discoverModels 未返回目录（服务缺失/未注册/无 opencode-go catalog）。',
+        '  为避免再次写入宿主不认识的模型 id（宿主对整条 mutate fail-closed 拒绝），未做任何写入；目录可用后自动恢复。',
+      ].join('\n'),
+    })
+  }
+
   // B4 (31, design §14.7.5): snapshot the host settings document revision
   // BEFORE the network wait. This is only a baseline for the post-fetch
   // freshness check below — never a source for the write plan itself.
@@ -389,6 +425,7 @@ export async function runGoSyncRound(deps: GoRoundDeps): Promise<GoSyncRoundResu
   const plan = planGoRoutes({
     keyFingerprint: source.keyFingerprint,
     entries: source.entries,
+    hostCatalogIds: deps.hostCatalogIds,
     currentRoutes,
     ownership,
     ref: config.ref,
@@ -431,6 +468,7 @@ export async function runGoSyncRound(deps: GoRoundDeps): Promise<GoSyncRoundResu
       overrideStorer: deps.overrideStorer,
       logger,
       keyFingerprint: source.keyFingerprint,
+      hostCatalogIds: deps.hostCatalogIds,
       confirmRemovals: config.confirmRemovals,
       adoptExisting: config.adoptExisting,
       // B4/N1: the revision this round validated (post-fetch == pre-fetch).

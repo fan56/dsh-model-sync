@@ -31,6 +31,7 @@ import {
   GO_OVERRIDE_STORER_SERVICE,
 } from '../lib/opencode-go-sync.js'
 import {
+  GO_HOST_CATALOG_SERVICE,
   GO_MIGRATION_ENTRIES_SERVICE,
   GO_MIGRATION_PUBLIC_CATALOG_SERVICE,
   GO_MIGRATION_ADOPT_DISABLED_SERVICE,
@@ -148,6 +149,17 @@ function createHarness({
     [GO_OVERRIDE_STORER_SERVICE]: { async read() { return undefined }, async updateOverrides() {} },
     [GO_FETCH_SERVICE]: fetchImpl,
     [GO_MIGRATION_ENTRIES_SERVICE]: OFFICIAL,
+    // 0.12.1: fake host runtime catalog = official fixture ∪ configured ids
+    // (lag shapes override this seam explicitly).
+    [GO_HOST_CATALOG_SERVICE]: [
+      ...new Set([
+        ...OFFICIAL.map((entry) => entry.id),
+        ...Object.values(initialRoutes).flatMap((section) =>
+          section !== null && typeof section === 'object' && Array.isArray(section.models)
+            ? section.models.map((model) => model?.id).filter((id) => typeof id === 'string')
+            : []),
+      ]),
+    ].sort((a, b) => a.localeCompare(b)),
     [GO_SCHEDULER_TIMERS_SERVICE]: {
       setTimeout(fn, ms) { const h = { fn, ms }; timers.push(h); return h },
       clearTimeout(h) { const i = timers.indexOf(h); if (i >= 0) timers.splice(i, 1) },

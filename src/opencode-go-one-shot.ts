@@ -225,6 +225,12 @@ export interface OneShotDeps {
   resolveEntries(apiKey: string): Promise<readonly GoModelRecord[]>
   /** Public catalog ids for id classification; undefined = fail-closed. */
   resolvePublicCatalogIds(apiKey: string, entries: readonly GoModelRecord[]): Promise<readonly string[] | undefined>
+  /**
+   * 0.12.1: host runtime catalog ids for opencode-go. `null` FAILS THE RUN
+   * CLOSED (zero writes) — without it the desired listing cannot be proven
+   * servable and the host would reject the whole mutate anyway.
+   */
+  resolveHostCatalogIds(): Promise<readonly string[] | null>
   /** ask-user seam, resolved lazily at invocation time. */
   resolveAsk(): AskServiceShape | undefined
   /**
@@ -547,6 +553,8 @@ function wrapReferenceRewrite(
 interface SharedPlanInputs {
   entries: readonly GoModelRecord[]
   publicCatalogIds: readonly string[] | undefined
+  /** Host runtime catalog ids (0.12.1); the run aborts before planning on null. */
+  hostCatalogIds: readonly string[]
   keyFingerprint: string
 }
 
@@ -578,6 +586,7 @@ function buildTargetDeps(
     logger: deps.logger,
     entries: shared.entries,
     publicCatalogIds: shared.publicCatalogIds,
+    hostCatalogIds: shared.hostCatalogIds,
     routes: deps.goConfig.routes,
     ref: deps.goConfig.ref,
     keyFingerprint: shared.keyFingerprint,
@@ -729,6 +738,11 @@ function perIdActionLines(plan: MigrationPlan): string[] {
   return lines
 }
 
+/** Host-catalog lag ids of a plan (official ids excluded from the desired write). */
+function hostCatalogLagOf(plan: MigrationPlan): string[] {
+  return plan.hostCatalogLagIds ?? []
+}
+
 function buildConfirmQuestion(stamp: string, prepared: PreparedTarget[], modelsStoreBackup: string | undefined, rewriteRefs: RewriteRefMode): AskItemShape {
   const lines: string[] = []
   lines.push('即将执行 opencode-go 一键迁移（写入前最后确认）。')
@@ -759,6 +773,17 @@ function buildConfirmQuestion(stamp: string, prepared: PreparedTarget[], modelsS
   for (const item of prepared) {
     lines.push(`  [${item.target.key}]`)
     for (const line of item.plan.managedAfterMigration.split('\n')) lines.push(`    ${line}`)
+  }
+  lines.push('')
+  // 0.12.1: host-catalog lag ids — the section the user most needs to see,
+  // because these OFFICIAL ids are deliberately not written.
+  const lagIds = hostCatalogLagOf(prepared[0]!.plan)
+  lines.push('【宿主目录滞后（官方有、宿主内置目录没有 —— 本轮不写入）】')
+  if (lagIds.length > 0) {
+    lines.push(`  ${lagIds.join(', ')}`)
+    lines.push('  宿主侧滞后，非本插件问题；宿主升级后 sync 自动纳入。')
+  } else {
+    lines.push('  （无 —— 官方 listing 全部被宿主目录覆盖）')
   }
   lines.push('')
   lines.push(`【槽位】${slotSummary(prepared[0]!.plan)}（按 opencode.go.routes 配置；未配置的槽不创建，google 缺省不建）`)
@@ -1061,7 +1086,21 @@ export async function runMigrateGoOneShot(
       return { kind: 'error', text: `migrate-go: official listing unavailable (${err instanceof Error ? err.message : String(err)}); zero writes` }
     }
     const publicCatalogIds = await deps.resolvePublicCatalogIds(apiKey, entries)
-    const shared: SharedPlanInputs = { entries, publicCatalogIds, keyFingerprint: fingerprintKey(apiKey.trim()) }
+    // 0.12.1 fail-closed: no host runtime catalog → the run aborts before any
+    // plan/write. Never fail open onto the unverified full listing.
+    const hostCatalogIds = await deps.resolveHostCatalogIds()
+    if (hostCatalogIds === null) {
+      return {
+        kind: 'error',
+        text: [
+          'migrate-go: host runtime catalog unavailable（host-catalog-unavailable）—— 已中止：零写入。',
+          '  宿主 llm 服务未能返回 opencode-go 的内置目录（discoverModels 失败/未注册）。',
+          '  继续迁移会写入宿主目录不认识的模型 id（宿主对整条 mutate fail-closed 拒绝，0.12.0 故障根因）；',
+          '  待宿主目录可读后重跑 /model-sync migrate-go。',
+        ].join('\n'),
+      }
+    }
+    const shared: SharedPlanInputs = { entries, publicCatalogIds, hostCatalogIds, keyFingerprint: fingerprintKey(apiKey.trim()) }
 
     const prepared: PreparedTarget[] = []
     const notMigratable: string[] = []
@@ -1298,6 +1337,10 @@ export async function runMigrateGoOneShot(
       const add = item.plan.idActions.filter((action) => action.op === 'add' || action.op === 'move').length
       const del = item.plan.idActions.filter((action) => action.op === 'delete').length
       lines.push(`  [${item.target.key}] slots: ${slotSummary(item.plan)}; +${add}/-${del}; ${desiredCount} managed models; state after: ${postPlan.state}`)
+      const lagIds = hostCatalogLagOf(item.plan)
+      if (lagIds.length > 0) {
+        lines.push(`    host-catalog lag (未写入，宿主升级后自动纳入): ${lagIds.join(', ')}`)
+      }
       lines.push(`    backup: ${item.patchBackup.backup}`)
       lines.push(`    rollback: /model-sync migrate rollback --plan ${item.plan.planHash}`)
     }

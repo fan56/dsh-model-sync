@@ -175,6 +175,16 @@ async function withHarness(fn, { initialRoutes = {}, configOverrides = {}, paylo
     [GO_OVERRIDE_STORER_SERVICE]: tempAccessor,
     [GO_FETCH_SERVICE]: fetchImpl,
     [GO_MIGRATION_STORE_SERVICE]: migrationStore,
+    // 0.12.1: the host llm adapter answers model-discovery from its in-memory
+    // catalog — the fake serves the fixture ids so the round's
+    // catalog-intersection sees exactly the official payload (no filtering).
+    // Catalog-failure shapes override this (or GO_HOST_CATALOG_SERVICE: null).
+    llm: {
+      discoverModels: async (_settingsNs, request) => {
+        if (request?.provider !== 'opencode-go') return []
+        return officialPayload.data.map((entry) => ({ id: entry.id, name: entry.name ?? entry.id }))
+      },
+    },
     // P1c-2: keep the go scheduler dormant in this command-path test — no real
     // timer may fire an extra round (the jitter window is otherwise 0–5s).
     [GO_SCHEDULER_TIMERS_SERVICE]: { setTimeout: () => ({ stub: true }), clearTimeout: () => {} },
@@ -580,6 +590,22 @@ await checkAsync('O1 #1 (S1b): migration record write fails → gap is reported,
   assert.match(result.text, /migration record could not be persisted/)
   assert.match(result.text, /\/model-sync adopt go/)
 }, { migrationWrite: () => { throw new Error('record store full') } }))
+
+await checkAsync('P2-③ real wiring: a strict reloadMigration read failure skips the route (canWrite-unavailable), zero writes', () => withHarness(async ({ invoke, settings }) => {
+  // index.ts wires the per-mutate second gate as loadMigrationStatus({strict:true})
+  // → store.readStrict. A store error must reach that gate as a refusal
+  // (canWrite-unavailable), never degrade to "no record" and write anyway.
+  const result = await invoke('go')
+  assert.equal(result.kind, 'success', `a skipped route is not a failed round: ${result.text}`)
+  assert.equal(settings.mutations.length, 0, 'zero settings writes — the strict gate refused the mutate')
+  assert.match(result.text, /canWrite-unavailable/)
+}, { serviceOverrides: {
+  [GO_MIGRATION_STORE_SERVICE]: {
+    async readStrict() { throw new Error('models-store.json unreadable (strict seam)') },
+    async read() { return undefined },
+    async write() {},
+  },
+} }))
 
 await checkAsync('O1 #1 (S1 gate): a round with no migration record leaves the next round gated', async () => {
   const settings = mockSettings({ 'opencode-go': { models: [{ id: 'hy4-flash-free', name: 'hy4' }] } })

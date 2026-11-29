@@ -681,7 +681,13 @@ function ownedLegacyRouteFixture(entryId = 'qwen4-max') {
 await checkAsync('partial failure: one route rejected, the other written, ledger not advanced on failure', async () => {
   const legacy = ownedLegacyRouteFixture()
   const plan = legacy.planOwned()
-  const settings = createMockSettings({ throwFor: { 'opencode-go-msg': new Error('validation refused') } })
+  // M3: an unset needs a LIVE section — the mock must hold the legacy route
+  // (the old code sent a pointless unset mutate for an absent section, which
+  // is exactly the behavior the M3 fix removed).
+  const settings = createMockSettings({
+    routes: { 'opencode-go-msg': { models: [{ id: 'qwen4-max' }] } },
+    throwFor: { 'opencode-go-msg': new Error('validation refused') },
+  })
   const store = createMockStore({
     [legacy.ledgerKey]: { routeFields: legacy.fields, managed: { 'qwen4-max': { hash: profileHash(legacy.current[0]) } } },
   })
@@ -815,7 +821,9 @@ await checkAsync('guard (N1 residual): user edit between mutate() and the post-m
 
 await checkAsync('guard (N1 residual): no mid-window edit lets both routes write; the next round is idempotent', async () => {
   const legacy = ownedLegacyRouteFixture()
-  const settings = createMockSettings({ revision: 1 })
+  // M3: seed the live legacy section so the unset is a real mutate (an absent
+  // section is ledger-only cleanup since the M3 fix).
+  const settings = createMockSettings({ revision: 1, routes: { 'opencode-go-msg': { models: [{ id: 'qwen4-max' }] } } })
   const store = createMockStore()
   const plan = legacy.planOwned()
   const first = await writeGoPlan(plan, deps(settings, store, { expectedRevision: 1 }))
@@ -1446,6 +1454,193 @@ await checkAsync('oldfox #1: no-change ledger lock timeout keeps store-lock-time
   const text = formatGoRoundReport(asSource(), out)
   assert.ok(text.includes(LOCK_PATH), 'lock diagnostics preserved')
   assert.match(text, /Retry the operation/, 'zero-write lock advice stays truthful on a no-change path')
+})
+
+// ---------------------------------------------------------------------------
+// 0.12.1 host-catalog intersection (H5a immediate removal / H5b fail-closed
+// kept refusal / H2 writer-side legacy gate / M3 no-mutate cleanup / H3 strip)
+// ---------------------------------------------------------------------------
+
+await checkAsync('H5a: a deletion-candidate the host catalog does not know is removed immediately (no double-round wait)', async () => {
+  const plan = planGoRoutes({
+    keyFingerprint: KEY,
+    entries: [chatEntry('hy4')],
+    currentRoutes: { 'opencode-go': routeState([{ id: 'beam-free', name: 'beam-free' }]) },
+    ownership: { [key('opencode-go')]: { routeFields: planGoRouteFields([]), managed: { 'beam-free': { hash: profileHash(profile('beam-free')) } } } },
+  })
+  const settings = createMockSettings({ routes: { 'opencode-go': { models: [{ id: 'beam-free' }, { id: 'hy4' }] } } })
+  const store = createMockStore({ [key('opencode-go')]: { routeFields: planGoRouteFields([]), managed: { 'beam-free': { hash: profileHash(profile('beam-free')) } } } })
+  const out = await writeGoPlan(plan, deps(settings, store, { hostCatalogIds: ['hy4'] }))
+  assert.equal(out.writtenRoutes.length, 1, 'the route wrote despite the pending removal')
+  const models = findSetModels(settings.mutations[0], 'opencode-go')
+  assert.deepEqual(models.map((m) => m.id), ['hy4'], 'beam-free removed in round 1 — the double-round counter can never persist when the host rejects the write')
+  assert.ok(out.report.some((e) => e.code === 'deleted' && e.id === 'beam-free'))
+  const ledger = store.data.get(key('opencode-go'))
+  assert.equal(ledger.managed['beam-free'], undefined, 'ledger drops the removed id')
+})
+
+await checkAsync('H5b: kept host-unknown ids fail the route closed (zero writes, actionable error)', async () => {
+  const plan = planGoRoutes({
+    keyFingerprint: KEY,
+    entries: [chatEntry('hy4')],
+    currentRoutes: { 'opencode-go': routeState([{ id: 'user-lag', name: 'user-lag' }]) },
+    ownership: {},
+  })
+  const settings = createMockSettings({ routes: { 'opencode-go': { models: [{ id: 'user-lag' }] } } })
+  const store = createMockStore()
+  const out = await writeGoPlan(plan, deps(settings, store, { hostCatalogIds: ['hy4'] }))
+  assert.deepEqual(out.failedRoutes.map((f) => ({ route: f.route, reason: f.reason })),
+    [{ route: 'opencode-go', reason: 'host-catalog-unknown-models' }])
+  assert.equal(settings.mutations.length, 0, 'zero settings writes — the host would reject the whole mutate')
+  assert.ok(out.report.some((e) => e.code === 'host-catalog-unknown-models' && e.message.includes('user-lag')))
+  assert.equal(out.report.some((e) => e.code === 'added'), false, 'no added line is advertised for an unwritten route')
+})
+
+await checkAsync('H5b: host-known ids keep writing normally (no false refusal)', async () => {
+  const plan = planGoRoutes({
+    keyFingerprint: KEY,
+    entries: [chatEntry('hy4'), chatEntry('qwen4-max')],
+    currentRoutes: { 'opencode-go': routeState([{ id: 'custom-ok', name: 'custom-ok' }]) },
+    ownership: {},
+  })
+  const settings = createMockSettings({ routes: { 'opencode-go': { models: [{ id: 'custom-ok' }] } } })
+  const out = await writeGoPlan(plan, deps(settings, createMockStore(), { hostCatalogIds: ['hy4', 'qwen4-max', 'custom-ok'] }))
+  assert.deepEqual(out.failedRoutes, [])
+  assert.equal(out.writtenRoutes.length, 1)
+})
+
+// P1-1: host-catalog enforcement is scoped to the CATALOG-REUSE route (the
+// builtin provider id). A custom go.routes.chat name keeps its own
+// api/baseURL and is never validated against the runtime catalog.
+await checkAsync('P1-1: a custom chat route writes host-unknown ids normally (no immediate delete, no refusal)', async () => {
+  const plan = planGoRoutes({
+    keyFingerprint: KEY,
+    entries: [chatEntry('hy4')],
+    currentRoutes: { 'my-go-route': routeState([{ id: 'user-lag', name: 'user-lag' }]) },
+    routes: { chat: 'my-go-route' },
+    ownership: {},
+  })
+  const settings = createMockSettings({ routes: { 'my-go-route': { models: [{ id: 'user-lag' }] } } })
+  const store = createMockStore()
+  const out = await writeGoPlan(plan, deps(settings, store, { hostCatalogIds: ['hy4'] }))
+  assert.deepEqual(out.failedRoutes, [], 'no host-catalog-unknown-models refusal for a non-catalog route')
+  assert.deepEqual(out.writtenRoutes, ['my-go-route'])
+  const models = findSetModels(settings.mutations[0], 'my-go-route')
+  assert.deepEqual(models.map((m) => m.id).sort(), ['hy4', 'user-lag'], 'desired + kept user id both written')
+  assert.equal(out.report.some((e) => e.code === 'deleted'), false, 'no immediate delete on a non-catalog route')
+})
+
+await checkAsync('P1-1: a custom chat route deletion-candidate follows the normal two-round path', async () => {
+  const fields = planGoRouteFields([])
+  const plan = planGoRoutes({
+    keyFingerprint: KEY,
+    entries: [chatEntry('hy4')],
+    currentRoutes: { 'my-go-route': routeState([{ id: 'stale-managed', name: 'stale-managed' }]) },
+    routes: { chat: 'my-go-route' },
+    ownership: { [goOwnershipKey('my-go-route', KEY)]: { routeFields: fields, managed: { 'stale-managed': { hash: profileHash(profile('stale-managed')) } } } },
+  })
+  const settings = createMockSettings({ routes: { 'my-go-route': { models: [{ id: 'stale-managed' }] } } })
+  const store = createMockStore({ [goOwnershipKey('my-go-route', KEY)]: { routeFields: fields, managed: { 'stale-managed': { hash: profileHash(profile('stale-managed')) } } } })
+  const out = await writeGoPlan(plan, deps(settings, store, { hostCatalogIds: ['hy4'] }))
+  assert.deepEqual(out.writtenRoutes, ['my-go-route'])
+  // Round 1 of 2: the candidate is kept (host-unknown immediate removal must
+  // NOT fire on a route that does not reuse the builtin catalog).
+  const models = findSetModels(settings.mutations[0], 'my-go-route')
+  assert.deepEqual(models.map((m) => m.id).sort(), ['hy4', 'stale-managed'], 'candidate kept pending the normal confirmation')
+  assert.ok(out.report.some((e) => e.code === 'deletion-pending' && e.id === 'stale-managed'))
+})
+
+await checkAsync('H2: a failed main-route write defers legacy unsets (skipped main-route-not-ready)', async () => {
+  const fields = planGoRouteFields([])
+  const legacyModel = profile('legacy-msg')
+  const plan = planGoRoutes({
+    keyFingerprint: KEY,
+    entries: [chatEntry('hy4'), msgEntry('legacy-msg')],
+    currentRoutes: {
+      'opencode-go': routeState([{ id: 'legacy-msg', name: 'legacy-msg' }]),
+      'opencode-go-msg': routeState([{ id: 'legacy-msg', name: 'legacy-msg' }]),
+    },
+    ownership: {
+      [key('opencode-go-msg')]: { routeFields: fields, managed: { 'legacy-msg': { hash: profileHash(legacyModel) } } },
+    },
+  })
+  const settings = createMockSettings({
+    routes: {
+      'opencode-go': { models: [{ id: 'legacy-msg' }] },
+      'opencode-go-msg': { models: [{ id: 'legacy-msg' }] },
+    },
+    throwFor: { 'opencode-go': new Error('validation refused') },
+  })
+  const store = createMockStore({
+    [key('opencode-go-msg')]: { routeFields: fields, managed: { 'legacy-msg': { hash: profileHash(legacyModel) } } },
+  })
+  const out = await writeGoPlan(plan, deps(settings, store))
+  assert.deepEqual(out.failedRoutes.map((f) => f.route), ['opencode-go'])
+  const msg = out.routes.find((r) => r.route === 'opencode-go-msg')
+  assert.equal(msg.status, 'skipped')
+  assert.equal(msg.reason, 'main-route-not-ready')
+  assert.equal(settings.mutations.length, 1, 'only the failed main-route mutate ran; the legacy route was NOT torn down')
+  assert.equal(store.data.has(key('opencode-go-msg')), true, 'legacy ledger kept (no teardown while the main route is not healthy)')
+})
+
+await checkAsync('M3: an absent section with a leftover ledger key cleans the LEDGER without any unset mutate', async () => {
+  const fields = planGoRouteFields([])
+  const legacyModel = profile('legacy-msg')
+  const plan = planGoRoutes({
+    keyFingerprint: KEY,
+    entries: [chatEntry('hy4'), msgEntry('legacy-msg')],
+    currentRoutes: { 'opencode-go-msg': routeState([{ id: 'legacy-msg', name: 'legacy-msg' }]) },
+    ownership: {
+      [key('opencode-go-msg')]: { routeFields: fields, managed: { 'legacy-msg': { hash: profileHash(legacyModel) } } },
+    },
+  })
+  // The live descriptor has NO opencode-go-msg section (already removed).
+  const settings = createMockSettings({ routes: {} })
+  const store = createMockStore({
+    [key('opencode-go-msg')]: { routeFields: fields, managed: { 'legacy-msg': { hash: profileHash(legacyModel) } } },
+  })
+  const out = await writeGoPlan(plan, deps(settings, store))
+  const msg = out.routes.find((r) => r.route === 'opencode-go-msg')
+  assert.equal(msg.status, 'no-change', 'no-change: the section is absent, no unset mutate exists')
+  assert.equal(settings.mutations.length, 1, 'only the managed-route mutate ran (M3: no pointless unset)')
+  assert.equal(store.data.has(key('opencode-go-msg')), false, 'the leftover ledger key is still deleted')
+})
+
+await checkAsync('H3: empty-string api/baseURL are stripped on any route; non-empty only on the builtin route', async () => {
+  // builtin route: non-empty + empty both stripped
+  const builtinPlan = planGoRoutes({
+    keyFingerprint: KEY, entries: [chatEntry('hy4')],
+    currentRoutes: { 'opencode-go': routeState([], { api: 'openai-completions', baseURL: '' }) },
+    ownership: {},
+  })
+  const builtinSettings = createMockSettings({ routes: { 'opencode-go': { models: [], api: 'openai-completions', baseURL: '' } } })
+  await writeGoPlan(builtinPlan, deps(builtinSettings, createMockStore()))
+  const section = builtinSettings.state.get('opencode-go')
+  assert.equal(section.api, undefined, 'builtin: non-empty api stripped (catalog-reuse)')
+  assert.equal(section.baseURL, undefined, 'builtin: EMPTY-string baseURL also stripped (the host rejects api:"")')
+
+  // custom chat route name: non-empty preserved, empty stripped
+  const customPlan = planGoRoutes({
+    keyFingerprint: KEY, entries: [chatEntry('hy4')],
+    routes: { chat: 'my-go-route' },
+    currentRoutes: { 'my-go-route': routeState([], { api: 'openai-completions', baseURL: 'https://example.invalid' }) },
+    ownership: {},
+  })
+  const customSettings = createMockSettings({ routes: { 'my-go-route': { models: [], api: 'openai-completions', baseURL: 'https://example.invalid' } } })
+  await writeGoPlan(customPlan, deps(customSettings, createMockStore()))
+  const custom = customSettings.state.get('my-go-route')
+  assert.equal(custom.api, 'openai-completions', 'custom route: non-empty api PRESERVED (it needs api/baseURL to serve)')
+  assert.equal(custom.baseURL, 'https://example.invalid', 'custom route: non-empty baseURL PRESERVED')
+
+  const customEmpty = planGoRoutes({
+    keyFingerprint: KEY, entries: [chatEntry('hy4')],
+    routes: { chat: 'my-go-route' },
+    currentRoutes: { 'my-go-route': routeState([], { api: '' }) },
+    ownership: {},
+  })
+  const customEmptySettings = createMockSettings({ routes: { 'my-go-route': { models: [], api: '' } } })
+  await writeGoPlan(customEmpty, deps(customEmptySettings, createMockStore()))
+  assert.equal(customEmptySettings.state.get('my-go-route').api, undefined, 'custom route: empty-string api is garbage the host rejects — stripped everywhere')
 })
 
 console.log(`\n${passed} passed, ${failed} failed`)
