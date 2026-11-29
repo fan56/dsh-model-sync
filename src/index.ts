@@ -83,6 +83,7 @@ import {
   type OfficialSchedulerTimers,
 } from './official-scheduler.ts'
 import {
+  runInteractiveMigratePicker,
   runInteractiveMigratePrompt,
   runOfficialMigrate,
   runOfficialRollback,
@@ -746,7 +747,7 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
         name: 'model-sync',
         description: 'Sync pi.dev Builtin Providers (bare), or sync/migrate/rollback/status official custom providers (e.g. /model-sync go, /model-sync migrate zai-cn)',
         input: {
-          hint: 'go | zai-cn | zai | migrate <provider> [--all-profiles] [--confirm] | rollback <provider> | status [provider]',
+          hint: 'go | zai-cn | zai | migrate [provider] [--all-profiles] [--confirm] | rollback <provider> | status [provider]',
         },
         handler: async (invocation) => {
           const tokens = invocation.rawInput.trim().split(/\s+/).filter((t) => t.length > 0)
@@ -798,10 +799,26 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
           if (lowerSub === 'migrate-go' || lowerSub === 'migrate') {
             const targetName = lowerSub === 'migrate-go' ? 'opencode-go' : positional[0]
             if (targetName === undefined) {
-              return {
-                kind: 'error',
-                text: 'usage: /model-sync migrate <provider> [--all-profiles] [--confirm] (e.g. /model-sync migrate go)',
-              } satisfies CommandResult
+              const ask = (() => {
+                try {
+                  return cmdCtx.get('userQuestions') as AskServiceShape | undefined
+                } catch {
+                  return undefined
+                }
+              })()
+              try {
+                return await runInteractiveMigratePicker({
+                  adapters: listOfficialAdapters(),
+                  depsFor: (adapter) => buildMigrateDeps(cmdCtx, adapter),
+                  allProfiles: flags.has('--all-profiles'),
+                  ask,
+                  agent: invocation.agent,
+                  signal: invocation.signal,
+                })
+              } catch (error) {
+                const message = error instanceof Error ? error.message : String(error)
+                return { kind: 'error', text: `migrate failed: ${message}` } satisfies CommandResult
+              }
             }
             const adapter = resolveOfficialAdapter(targetName)
             if (adapter === undefined) {

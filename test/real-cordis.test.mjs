@@ -672,6 +672,110 @@ await checkAsync('bare /model-sync interactive prompt: Yes -> multiSelect auto-m
   }
 })
 
+await checkAsync('bare `/model-sync migrate` without provider opens picker and migrates selected provider', async () => {
+  const { readFileSync: readSync, writeFileSync: writeSync, mkdirSync: mkDir } = await import('node:fs')
+  const goFixture = JSON.parse(readSync(new URL('./fixtures/opencode-go-models.json', import.meta.url), 'utf8'))
+  const scratch = mkdtempSync(join(tmpdir(), 'model-sync-migrate-picker-cordis-'))
+  const profileDir = join(scratch, 'profiles', 'demo')
+  mkDir(profileDir, { recursive: true })
+  writeSync(join(profileDir, 'cordis.patch.yml'), '- id: llm-pi-ai\n  config:\n    providers:\n      opencode-go:\n        apiKeyEnv: OPENCODE_GO_API_KEY\n')
+  const storePath = join(scratch, 'models-store.json')
+
+  let rev = 1
+  const state = {
+    providers: {
+      'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY', models: [{ id: 'deepseek-v4.1-flash' }] },
+    },
+    defaultModel: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' },
+  }
+  const askCalls = []
+  const root = new Context()
+  root.provide('settings', {
+    describe() {
+      return [
+        { ns: 'llm-pi-ai', revision: rev, user: { providers: structuredClone(state.providers) } },
+        { ns: 'agent-default-model', revision: rev, user: structuredClone(state.defaultModel) },
+      ]
+    },
+    async mutate(ns, ops, expectedRevision) {
+      if (expectedRevision !== undefined && expectedRevision !== rev) {
+        throw Object.assign(new Error('conflict'), { code: 'SETTINGS_CONFLICT' })
+      }
+      if (ns === 'llm-pi-ai') {
+        for (const op of ops) {
+          if (op.path[0] === 'providers' && op.path.length === 2) {
+            if (op.op === 'unset') delete state.providers[op.path[1]]
+            else state.providers[op.path[1]] = structuredClone(op.value)
+          }
+        }
+      } else if (ns === 'agent-default-model') {
+        for (const op of ops) {
+          if (op.path.length === 1) {
+            if (op.op === 'unset') delete state.defaultModel[op.path[0]]
+            else state.defaultModel[op.path[0]] = structuredClone(op.value)
+          }
+        }
+      }
+      rev += 1
+    },
+  })
+  root.provide('profileContext', { name: 'demo', dir: profileDir })
+  root.provide('credentials', {
+    async describe(ref) { return { configured: ref === 'OPENCODE_GO_API_KEY' } },
+    async resolve(ref) { return ref === 'OPENCODE_GO_API_KEY' ? { value: 'sk-cordis-go' } : undefined },
+  })
+  root.provide('launchEnvironment', { get: () => undefined })
+  root.provide('userQuestions', {
+    async ask(req) {
+      askCalls.push(req)
+      const q = req.questions[0]
+      assert.equal(q.id, 'official-migrate-picker')
+      assert.equal(q.multiSelect, true)
+      return { answers: [{ id: q.id, selected: ['opencode-go'] }] }
+    },
+  })
+  root.provide(plugin.OFFICIAL_FETCH_SERVICE, async () => ({ status: 200, json: async () => goFixture }))
+  root.provide(plugin.OFFICIAL_SESSION_HEADER_DETECT_SERVICE, () => true)
+  root.provide(plugin.OFFICIAL_COMPAT_HINTS_SERVICE, () => ({}))
+  root.provide(plugin.OFFICIAL_MIGRATION_PATHS_SERVICE, {
+    home: scratch,
+    modelsStorePath: storePath,
+    profilesDir: join(scratch, 'profiles'),
+  })
+
+  root.plugin(commandsPlugin)
+  const fiber = root.plugin(plugin, {
+    writeMode: 'settings',
+    intervalMinutes: 0,
+    startupDelaySeconds: 3600,
+    managedRoutes: ['opencode-go'],
+    officialSync: { 'opencode-go': { intervalMinutes: 0 } },
+  })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => { throw new Error('unexpected global fetch') }
+
+  try {
+    await fiber
+    const cmd = root.get('commands').find(undefined, 'model-sync')
+    const res = await cmd.handler({
+      commandId: 'c1',
+      agent: { id: 'a1' },
+      rawInput: 'migrate',
+      attachments: [],
+      signal: new AbortController().signal,
+    })
+    assert.equal(res.kind, 'success', res.text)
+    assert.equal(askCalls.length, 1, 'picker asks once without duplicate confirmation')
+    assert.equal(state.providers['opencode-go'], undefined)
+    assert.ok(state.providers['opencode-go-chat'])
+  } finally {
+    await fiber.dispose()
+    globalThis.fetch = originalFetch
+    resetModelsStoreCache()
+    rmSync(scratch, { recursive: true, force: true })
+  }
+})
+
 // ---------------------------------------------------------------------------
 // Summary
 // ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ import {
 } from '../lib/official-store.js'
 import {
   createDefaultPatchIo,
+  runInteractiveMigratePicker,
   runInteractiveMigratePrompt,
   runOfficialMigrate,
   runOfficialRollback,
@@ -558,6 +559,93 @@ test('runInteractiveMigratePrompt does not record decline when ask throws or use
     assert.equal(dismissed.prompted, true)
     assert.deepEqual(dismissed.declinedAdapterIds, [])
     assert.deepEqual((await promptStore.read()).declinedAdapters, {})
+  } finally {
+    resetModelsStoreCache()
+    rmSync(ws.root, { recursive: true, force: true })
+  }
+})
+
+test('runInteractiveMigratePicker ignores prior decline, migrates selected providers cleanly, and falls back when non-interactive', async () => {
+  const ws = setupScratchWorkspace()
+  try {
+    const patchPath = join(ws.desktopDir, 'cordis.patch.yml')
+    const settings = createFilePatchSettingsService(createDefaultPatchIo(patchPath))
+    const storeAccessor = loadModelsStore(ws.storePath)
+    // Simulate a prior decline on bare /model-sync — explicit `/model-sync migrate` must ignore it
+    const promptStore = createOfficialMigratePromptStore(storeAccessor, 'desktop')
+    await promptStore.markDeclined(['opencode-go', 'zai-coding-cn'], 'user-declined', 1_700_000_000_000)
+
+    const depsFor = (adapter) => ({
+      adapter,
+      config: adapter.id === 'opencode-go'
+        ? baseConfig
+        : { intervalMinutes: 60, modelsUrl: ZAI_CODING_CN_MODELS_URL, sessionHeader: 'auto', routes: { chat: 'zai-coding-cn-chat' } },
+      home: ws.home,
+      modelsStorePath: ws.storePath,
+      profilesDir: ws.profilesDir,
+      currentProfile: { key: 'desktop', dir: ws.desktopDir },
+      currentSettings: settings,
+      credentialCtx: makeCredCtx({ OPENCODE_GO_API_KEY: 'sk-go', ZAI_CODING_CN_API_KEY: 'sk-zai' }),
+      logger: noopLogger,
+      detectHostSessionHeader: () => true,
+      loadPiAiCompatHints: () => ({}),
+      loadPiAiModelHints: () => ({}),
+      fetchImpl: async () => ({
+        status: 200,
+        json: async () => adapter.id === 'opencode-go'
+          ? fixture
+          : { object: 'list', data: [{ id: 'glm-5.4' }] },
+      }),
+      resolveAsk: () => { throw new Error('must not ask confirmation a second time') },
+      storeAccessor,
+    })
+
+    // Non-interactive fallback -> usage error
+    const noChannel = await runInteractiveMigratePicker({
+      adapters: [opencodeGoAdapter, zaiCodingCnAdapter],
+      depsFor,
+      ask: undefined,
+    })
+    assert.equal(noChannel.kind, 'error')
+    assert.match(noChannel.text, /usage: \/model-sync migrate <provider>/)
+
+    // Interactive picker presents BOTH previously-declined providers and migrates checked zai-coding-cn
+    const pickerRequests = []
+    const res = await runInteractiveMigratePicker({
+      adapters: [opencodeGoAdapter, zaiCodingCnAdapter],
+      depsFor,
+      ask: {
+        async ask(req) {
+          pickerRequests.push(req)
+          const q = req.questions[0]
+          assert.equal(q.id, 'official-migrate-picker')
+          assert.equal(q.multiSelect, true)
+          assert.deepEqual(q.options.map((o) => o.label), ['opencode-go', 'zai-coding-cn'])
+          return { answers: [{ id: q.id, selected: ['zai-coding-cn'] }] }
+        },
+      },
+    })
+    assert.equal(res.kind, 'success', res.text)
+    assert.equal(pickerRequests.length, 1)
+    assert.match(res.text, /zai-coding-cn-chat/)
+
+    const llm = settings.describe().find((d) => d.ns === 'llm-pi-ai').user.providers
+    assert.equal(llm['zai-coding-cn'], undefined)
+    assert.ok(llm['zai-coding-cn-chat'])
+    assert.ok(llm['opencode-go'], 'unselected opencode-go untouched')
+
+    // User cancels / selects empty -> zero writes
+    const cancelled = await runInteractiveMigratePicker({
+      adapters: [opencodeGoAdapter, zaiCodingCnAdapter],
+      depsFor,
+      ask: {
+        async ask(req) {
+          return { answers: [{ id: req.questions[0].id, selected: [] }] }
+        },
+      },
+    })
+    assert.equal(cancelled.kind, 'error')
+    assert.match(cancelled.text, /Cancelled/)
   } finally {
     resetModelsStoreCache()
     rmSync(ws.root, { recursive: true, force: true })
