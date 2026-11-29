@@ -1024,12 +1024,21 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
         const goRoutes = Object.values(value.routes ?? {})
         const liveDesc = rawSettings()?.describe().find((d) => d.ns === 'llm-pi-ai')
         const sections = readGoProviderSections(liveDesc, goRoutes)
-        const appliedIdentityRoutes = record?.appliedIdentityRoutes ?? Object.keys(sections ?? {})
+        // Catalog-reuse (0.12.0): legacy protocol routes disappear from
+        // settings once sync unsets them. Keeping their names in
+        // appliedIdentityRoutes would make `fingerprintGoIdentity` fill them
+        // with `{}` — a route set the persisted identity was never computed
+        // over — and the gate would read `drifted` forever. Shrink the route
+        // set to the sections that still exist so the identity, the stored
+        // route set, and the next round's status read all agree.
+        const presentRoutes = Object.keys(sections ?? {})
+        const appliedIdentityRoutes = (record?.appliedIdentityRoutes ?? presentRoutes)
+          .filter((route) => presentRoutes.includes(route))
         const appliedManagedIds = { ...(record?.appliedManagedIds ?? {}), [route]: [...managedIds].sort() }
         // Same helper + route-set convention as loadMigrationStatus: a normal
         // onboarding/own write must not look like a fingerprint drift next round.
         const { identity, appliedFingerprint } = appliedFingerprintFieldsOf(
-          sections, record, appliedManagedIds,
+          sections, { ...(record ?? {}), appliedIdentityRoutes }, appliedManagedIds,
         )
         await store.write({
           ...(record ?? {}),

@@ -1,5 +1,6 @@
-// P0 diagnostic: read-only profile extraction, structured diff report and
-// end-to-end orchestration with an injected fetch (no network, no writes).
+// P0 diagnostic: read-only profile extraction, structured single-route diff
+// report and end-to-end orchestration with an injected fetch (no network, no
+// writes). 0.12.0: one managed route diff + superseded legacy route listing.
 
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -10,7 +11,6 @@ import {
   runGoDiagnostic,
 } from '../lib/opencode-go-diagnose.js'
 import { parseGoModelsPayload, computeGoPayloadHash } from '../lib/opencode-go-source.js'
-import { groupGoModelsByProtocol } from '../lib/opencode-go-grouping.js'
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/opencode-go-models.json', import.meta.url), 'utf8'))
 const entries = parseGoModelsPayload(fixture)
@@ -44,33 +44,31 @@ const okSource = { ok: true, entries, authStatus: 'ok', keyFingerprint: 'abc123'
 // ---------------------------------------------------------------------------
 // Read-only profile extraction
 // ---------------------------------------------------------------------------
-check('readGoRoutesFromDescriptor: four default slots, empty when unconfigured', () => {
+check('readGoRoutesFromDescriptor: managed route always present; legacy routes only when they exist', () => {
   const routes = readGoRoutesFromDescriptor(undefined)
-  assert.deepEqual(routes.map((r) => r.route), [
-    'opencode-go', 'opencode-go-msg', 'opencode-go-resp', 'opencode-go-google',
-  ])
-  assert.deepEqual(routes.map((r) => r.slot), ['chat', 'msg', 'resp', 'google'])
-  for (const route of routes) assert.deepEqual(route.configuredIds, [])
-})
+  assert.deepEqual(routes.map((r) => r.route), ['opencode-go'])
+  assert.equal(routes[0].managed, true)
+  assert.deepEqual(routes[0].configuredIds, [])
 
-check('readGoRoutesFromDescriptor: reads model ids, tolerates malformed entries', () => {
-  const routes = readGoRoutesFromDescriptor(descriptor({
+  const routes2 = readGoRoutesFromDescriptor(descriptor({
     'opencode-go': { models: [{ id: 'keep' }, { name: 'no id' }, 42] },
     'opencode-go-msg': { models: [{ id: 'qwen4-max' }] },
     'opencode-go-google': { models: [{ id: 'gemini-4-argon' }] },
   }))
-  assert.deepEqual(routes[0].configuredIds, ['keep'])
-  assert.deepEqual(routes[1].configuredIds, ['qwen4-max'])
-  assert.deepEqual(routes[2].configuredIds, [])
-  assert.deepEqual(routes[3].configuredIds, ['gemini-4-argon'])
+  assert.deepEqual(routes2.map((r) => r.route), ['opencode-go', 'opencode-go-msg', 'opencode-go-google'])
+  assert.deepEqual(routes2.map((r) => r.managed), [true, false, false])
+  assert.deepEqual(routes2[0].configuredIds, ['keep'])
+  assert.deepEqual(routes2[1].configuredIds, ['qwen4-max'])
+  assert.deepEqual(routes2[2].configuredIds, ['gemini-4-argon'])
 })
 
-check('readGoRoutesFromDescriptor: includes extra opencode-go* routes only for known suffixes', () => {
+check('readGoRoutesFromDescriptor: ignores non-topology opencode-go* routes', () => {
   const routes = readGoRoutesFromDescriptor(descriptor({
     'opencode-go-experimental': { models: [{ id: 'x' }] },
     'opencode-go-resp': { models: [] },
     unrelated: { models: [{ id: 'y' }] },
   }))
+  assert.deepEqual(routes.map((r) => r.route), ['opencode-go', 'opencode-go-resp'])
   assert.equal(routes.some((r) => r.route === 'opencode-go-experimental'), false)
   assert.equal(routes.some((r) => r.route === 'unrelated'), false)
 })
@@ -78,11 +76,9 @@ check('readGoRoutesFromDescriptor: includes extra opencode-go* routes only for k
 // ---------------------------------------------------------------------------
 // Structured diff report
 // ---------------------------------------------------------------------------
-check('report: added/missing per slot, protocol ownership, entitlement status', () => {
-  const grouping = groupGoModelsByProtocol(entries)
+check('report: single managed-route diff; legacy routes listed as superseded', () => {
   const report = buildGoDiagnosticReport({
     source: okSource,
-    grouping,
     routes: readGoRoutesFromDescriptor(descriptor({
       'opencode-go': { models: [{ id: 'deepseek-v4.1-flash' }, { id: 'retired-id' }] },
       'opencode-go-msg': { models: [{ id: 'qwen4-max' }] },
@@ -95,19 +91,24 @@ check('report: added/missing per slot, protocol ownership, entitlement status', 
   assert.equal(report.keyFingerprint, 'abc123')
   assert.equal(report.payloadHash, okSource.payloadHash)
 
-  const chat = report.routes.find((r) => r.slot === 'chat')
-  assert.deepEqual(chat.official, ['deepseek-v4.1-flash'])
-  assert.deepEqual(chat.configured, ['deepseek-v4.1-flash', 'retired-id'])
-  assert.deepEqual(chat.added, [])
-  assert.deepEqual(chat.missing, ['retired-id'])
-  const msg = report.routes.find((r) => r.slot === 'msg')
-  assert.deepEqual(msg.official, ['qwen4-max'])
-  const resp = report.routes.find((r) => r.slot === 'resp')
-  assert.deepEqual(resp.official, ['grok-4.7'])
-  assert.deepEqual(resp.added, ['grok-4.7'])
-  const google = report.routes.find((r) => r.slot === 'google')
-  assert.deepEqual(google.official, ['gemini-4-argon'])
-  assert.deepEqual(google.added, ['gemini-4-argon'])
+  const managed = report.routes[0]
+  assert.equal(managed.route, 'opencode-go')
+  assert.equal(managed.superseded, undefined)
+  // Official = the FULL listing now (every entry lives on the managed route).
+  assert.deepEqual(managed.official, entries.map((entry) => entry.id))
+  assert.ok(managed.official.includes('deepseek-v4.1-flash'))
+  assert.ok(managed.official.includes('qwen4-max'))
+  assert.deepEqual(managed.configured, ['deepseek-v4.1-flash', 'retired-id'])
+  assert.deepEqual(managed.added, ['qwen4-max', 'grok-4.7', 'gemini-4-argon'])
+  assert.ok(managed.missing.includes('retired-id'))
+
+  const legacy = report.routes.find((r) => r.route === 'opencode-go-msg')
+  assert.equal(legacy.superseded, true)
+  assert.deepEqual(legacy.official, [], 'legacy routes have no official placement anymore')
+  assert.deepEqual(legacy.configured, ['qwen4-max'])
+  assert.deepEqual(legacy.added, [])
+  assert.deepEqual(legacy.missing, [])
+  assert.equal('slot' in managed, false)
 })
 
 check('report: failed source suppresses the misleading missing list', () => {
@@ -117,35 +118,36 @@ check('report: failed source suppresses the misleading missing list', () => {
   }
   const report = buildGoDiagnosticReport({
     source: failedSource,
-    grouping: groupGoModelsByProtocol([]),
     routes: readGoRoutesFromDescriptor(descriptor({
       'opencode-go': { models: [{ id: 'old-1' }, { id: 'old-2' }] },
     })),
   })
   assert.equal(report.authStatus, 'invalid')
   assert.deepEqual(report.error, failedSource.error)
-  const chat = report.routes.find((r) => r.slot === 'chat')
-  assert.deepEqual(chat.configured, ['old-1', 'old-2'])
-  assert.deepEqual(chat.official, [])
-  assert.deepEqual(chat.added, [])
-  assert.deepEqual(chat.missing, [], 'do not call configured models "missing" after a failed read')
+  const managed = report.routes[0]
+  assert.deepEqual(managed.configured, ['old-1', 'old-2'])
+  assert.deepEqual(managed.official, [])
+  assert.deepEqual(managed.added, [])
+  assert.deepEqual(managed.missing, [], 'do not call configured models "missing" after a failed read')
 })
 
-check('format: readable lines carry status, route diffs and unassigned ids', () => {
+check('format: readable lines carry status, the managed diff and the superseded hint', () => {
   const report = buildGoDiagnosticReport({
     source: okSource,
-    grouping: {
-      slots: { chat: ['a'], msg: [], resp: [], google: [] },
-      unassigned: [{ id: 'weird', protocols: ['x'], reason: 'unknown-protocol' }],
-    },
-    routes: readGoRoutesFromDescriptor(descriptor({ 'opencode-go': { models: [{ id: 'a' }, { id: 'b' }] } })),
+    routes: readGoRoutesFromDescriptor(descriptor({
+      'opencode-go': { models: [{ id: 'deepseek-v4.1-flash' }, { id: 'b' }] },
+      'opencode-go-resp': { models: [{ id: 'grok-4.7' }] },
+    })),
   })
   const text = formatGoDiagnosticReport(report)
   assert.match(text, /read-only; no settings written/)
   assert.match(text, /authStatus: ok/)
   assert.match(text, /keyFingerprint: abc123/)
-  assert.match(text, /opencode-go \[chat\].*\+none.*-b/)
-  assert.match(text, /unassigned: weird \(unknown-protocol\)/)
+  assert.match(text, /opencode-go \[managed\]/)
+  assert.match(text, /-b/)
+  assert.match(text, /opencode-go-resp \[legacy\/superseded\]/)
+  assert.match(text, /superseded by the single managed route/)
+  assert.equal(text.includes('unassigned:'), false)
 })
 
 // ---------------------------------------------------------------------------
@@ -165,11 +167,11 @@ await checkAsync('runGoDiagnostic: fixtures in, structured report out, no settin
   assert.equal(calls, 1)
   assert.equal(report.authStatus, 'ok')
   assert.equal(report.generatedAt, 99)
-  const chat = report.routes.find((r) => r.slot === 'chat')
-  assert.deepEqual(chat.added, [])
-  assert.deepEqual(chat.missing, ['legacy-only'])
-  const resp = report.routes.find((r) => r.slot === 'resp')
-  assert.deepEqual(resp.added, [])
+  const managed = report.routes[0]
+  assert.ok(managed.managed !== undefined || managed.route === 'opencode-go')
+  assert.ok(managed.missing.includes('legacy-only'))
+  const resp = report.routes.find((r) => r.route === 'opencode-go-resp')
+  assert.equal(resp.superseded, true)
   assert.deepEqual(resp.configured, ['grok-4.7'])
 })
 
@@ -182,7 +184,7 @@ await checkAsync('runGoDiagnostic with no key: no fetch, no-key status in report
   assert.equal(calls, 0)
   assert.equal(report.authStatus, 'unknown')
   assert.equal(report.error.kind, 'no-key')
-  assert.deepEqual(report.routes.find((r) => r.slot === 'chat').missing, [])
+  assert.deepEqual(report.routes[0].missing, [])
 })
 
 if (failed > 0) {

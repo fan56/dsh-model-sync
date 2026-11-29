@@ -238,17 +238,16 @@ await checkAsync('full round: fetch → plan → write, ledger persisted under <
   assert.equal(fetchCalls.length, 1, `exactly one official /v1/models request; report=${result.text}`)
   assert.equal(fetchCalls[0].headers.authorization, `Bearer ${KEY}`)
   assert.match(result.text, /source ok \(3 models/)
+  // 0.12.0 single route: every official entry lands on opencode-go.
   assert.match(result.text, /opencode-go: wrote/)
-  assert.match(result.text, /opencode-go-msg: wrote/)
-  assert.match(result.text, /opencode-go-resp: wrote/)
-  assert.deepEqual(modelsOf(settings, 'opencode-go'), ['hy4-flash-free'])
-  assert.deepEqual(modelsOf(settings, 'opencode-go-msg'), ['qwen4-max'])
-  assert.deepEqual(modelsOf(settings, 'opencode-go-resp'), ['grok-4.7'])
+  assert.deepEqual(modelsOf(settings, 'opencode-go'), ['grok-4.7', 'hy4-flash-free', 'qwen4-max'])
+  assert.deepEqual(modelsOf(settings, 'opencode-go-msg'), [], 'legacy protocol routes are no longer written')
+  assert.deepEqual(modelsOf(settings, 'opencode-go-resp'), [])
   assert.deepEqual(credentialWrites, [], 'sync never writes credentials')
   const doc = JSON.parse(await readFile(storeFile, 'utf8'))
   assert.ok(doc[`opencode-go#${FP}`] !== undefined, 'chat ledger persisted with the source fingerprint')
-  assert.ok(doc[`opencode-go-msg#${FP}`] !== undefined)
-  assert.ok(doc[`opencode-go-resp#${FP}`] !== undefined)
+  assert.ok(doc[`opencode-go-msg#${FP}`] === undefined)
+  assert.ok(doc[`opencode-go-resp#${FP}`] === undefined)
 }))
 
 await checkAsync('round is idempotent: a second identical payload writes no settings', () => withHarness(async ({ invoke, settings, fetchCalls }) => {
@@ -308,8 +307,8 @@ await checkAsync('eject go: retired command is rejected with zero writes and no 
 // the harness case checks the user-visible command surface.
 // ---------------------------------------------------------------------------
 
-function memoryOwnershipStore() {
-  const map = new Map()
+function memoryOwnershipStore(seed = {}) {
+  const map = new Map(Object.entries(seed))
   return {
     map,
     async read(key) { return map.get(key) },
@@ -318,7 +317,7 @@ function memoryOwnershipStore() {
   }
 }
 
-function directGoRound(settings, { ownershipStore = memoryOwnershipStore(), onFetch, onOwnWrite, migration, reloadMigration, payload = officialPayload, adoptExisting = false } = {}) {
+function directGoRound(settings, { ownershipStore = memoryOwnershipStore(), onFetch, onOwnWrite, migration, reloadMigration, payload = officialPayload, adoptExisting = false, expectedRevision } = {}) {
   return runGoSyncRound({
     settings,
     ownershipStore,
@@ -334,6 +333,7 @@ function directGoRound(settings, { ownershipStore = memoryOwnershipStore(), onFe
     },
     apiKey: KEY,
     observedAt: 0,
+    ...(expectedRevision !== undefined ? { expectedRevision } : {}),
     ...(migration !== undefined ? { migration } : {}),
     ...(reloadMigration !== undefined ? { reloadMigration } : {}),
     fetchImpl: async () => {
@@ -374,16 +374,16 @@ await checkAsync('B4: unchanged settings → normal write, then a second idempot
   const first = await directGoRound(settings, { ownershipStore: store, onOwnWrite })
   assert.equal(first.reason, 'completed')
   assert.equal(first.ok, true)
-  assert.deepEqual(first.write.writtenRoutes.sort(), ['opencode-go', 'opencode-go-msg', 'opencode-go-resp'])
+  assert.deepEqual(first.write.writtenRoutes.sort(), ['opencode-go'])
   assert.deepEqual(first.write.failedRoutes, [])
-  assert.equal(settings.mutations.length, 3)
-  assert.equal(owned, 3)
+  assert.equal(settings.mutations.length, 1)
+  assert.equal(owned, 1)
 
   const second = await directGoRound(settings, { ownershipStore: store, onOwnWrite })
   assert.equal(second.reason, 'completed')
   assert.deepEqual(second.write.writtenRoutes, [], 'second round is a no-change round')
-  assert.equal(settings.mutations.length, 3, 'no extra mutation on the second round')
-  assert.equal(owned, 3, 'no fingerprint update on a no-change round')
+  assert.equal(settings.mutations.length, 1, 'no extra mutation on the second round')
+  assert.equal(owned, 1, 'no fingerprint update on a no-change round')
   assert.equal(second.settingsChanged, undefined)
 })
 
@@ -402,7 +402,7 @@ await checkAsync('B4: store lock timeout and fetch-window edit are distinct fail
   }
   const locked = await directGoRound(lockedSettings, { ownershipStore: lockedStore })
   assert.deepEqual(locked.write.failedRoutes.map((f) => f.reason), [
-    'store-lock-timeout', 'store-lock-timeout', 'store-lock-timeout',
+    'store-lock-timeout',
   ])
   assert.deepEqual(locked.write.writtenRoutes, [])
   assert.deepEqual(lockedSettings.mutations, [], 'lock timeout produces zero settings writes')
@@ -516,21 +516,21 @@ await checkAsync('N1 window ②: edit after fetch validation but before the writ
   assert.equal(owned, 0, 'no appliedFingerprint update')
 })
 
-await checkAsync('N1: a normal unchanged-revision round still writes all three routes, then a second idempotent round', async () => {
+await checkAsync('N1: a normal unchanged-revision round still writes the managed route, then a second idempotent round', async () => {
   const settings = mockSettings()
   const store = memoryOwnershipStore()
   let owned = 0
   const first = await directGoRound(settings, { ownershipStore: store, onOwnWrite: () => { owned += 1 } })
   assert.equal(first.reason, 'completed')
   assert.equal(first.write.failedRoutes.length, 0, 'own writes advance the rolling revision baseline without false conflicts')
-  assert.deepEqual(first.write.writtenRoutes.sort(), ['opencode-go', 'opencode-go-msg', 'opencode-go-resp'])
-  assert.equal(settings.mutations.length, 3)
-  assert.equal(owned, 3)
+  assert.deepEqual(first.write.writtenRoutes.sort(), ['opencode-go'])
+  assert.equal(settings.mutations.length, 1)
+  assert.equal(owned, 1)
   const second = await directGoRound(settings, { ownershipStore: store, onOwnWrite: () => { owned += 1 } })
   assert.equal(second.reason, 'completed')
   assert.deepEqual(second.write.writtenRoutes, [])
-  assert.equal(settings.mutations.length, 3, 'second round is a no-change round')
-  assert.equal(owned, 3)
+  assert.equal(settings.mutations.length, 1, 'second round is a no-change round')
+  assert.equal(owned, 1)
 })
 
 // ---------------------------------------------------------------------------
@@ -564,7 +564,7 @@ await checkAsync('O1 #1 (S1): ledger write fails after settings landed → comma
   assert.match(result.text, /settings-written-unaccounted/)
   assert.match(result.text, /user-owned/)
   assert.match(result.text, /\/model-sync adopt go/)
-  assert.equal(settings.mutations.length, 3, 'all three settings writes landed')
+  assert.equal(settings.mutations.length, 1, 'the managed-route settings write landed')
 }, { serviceOverrides: { [GO_OWNERSHIP_STORE_SERVICE]: {
   async read() { return undefined },
   async write() { throw new Error('ledger full') },
@@ -598,10 +598,10 @@ await checkAsync('O1 #2 (K1, seam-simulated crash): settings written before a le
   }
   const first = await directGoRound(settings, { ownershipStore: failing })
   assert.equal(first.reason, 'write-failed')
-  assert.equal(first.write.failedRoutes.length, 3, 'every route whose ledger failed is a failed route')
+  assert.equal(first.write.failedRoutes.length, 1, 'every route whose ledger failed is a failed route')
   assert.ok(first.write.failedRoutes.every((f) => f.reason === 'settings-written-unaccounted'))
   assert.match(first.text, /settings-written-unaccounted/)
-  assert.equal(settings.mutations.length, 3, 'all three settings writes landed before the ledger failure')
+  assert.equal(settings.mutations.length, 1, 'the managed-route settings write landed before the ledger failure')
 
   // Next process / round sees no ledger for these models → user-owned, kept.
   const second = await directGoRound(settings, { ownershipStore: memoryOwnershipStore(), migration: APPLIED_MIGRATION })
@@ -635,24 +635,36 @@ await checkAsync('O1 #3 (S2): migrated + new model + ledger failure → new mode
 })
 
 await checkAsync('O1 #6 (S7): command text never says "no settings write" after an earlier route landed', async () => {
-  const settings = mockSettings()
-  const store = memoryOwnershipStore()
+  // 0.12.0: seed a fully plugin-owned legacy msg route so the plan has a
+  // second (unset) route to discard after the managed route landed.
+  const legacyModel = { id: 'qwen4-max', name: 'legacy' }
+  const { goOwnershipKey, profileHash, planGoRouteFields } = await import('../lib/opencode-go-planner.js')
+  const settings = mockSettings({ 'opencode-go-msg': { models: [legacyModel] } })
+  const store = memoryOwnershipStore({
+    [goOwnershipKey('opencode-go-msg', FP)]: {
+      routeFields: planGoRouteFields([]),
+      managed: { 'qwen4-max': { hash: profileHash(legacyModel) } },
+    },
+  })
   let bumped = false
   const wrappedStore = {
     ...store,
-    async read(key) {
-      if (!bumped && [...store.map.keys()].length > 0) {
+    async write(key, entry) {
+      // The FIRST ledger commit belongs to the managed route: bumping right
+      // after it puts the edit exactly inside the S7 window (route 2's
+      // pre-mutate freshness check then abandons the round).
+      store.write(key, entry)
+      if (!bumped) {
         bumped = true
         settings.userEdit('opencode-go-msg', [{ id: 'user-edit', name: 'user' }])
       }
-      return store.read(key)
     },
   }
-  const result = await directGoRound(settings, { ownershipStore: wrappedStore })
+  const result = await directGoRound(settings, { ownershipStore: wrappedStore, expectedRevision: 1 })
   assert.equal(bumped, true, 'the mid-round edit seam fired')
   assert.equal(result.reason, 'settings-changed-during-sync')
   assert.match(result.text, /already written this round: \[opencode-go\]/, 'written route is named')
-  assert.match(result.text, /discarded with no settings write: \[opencode-go-msg,?\s*opencode-go-resp\]/, 'discarded routes are named')
+  assert.match(result.text, /discarded with no settings write: \[opencode-go-msg\]/, 'discarded routes are named')
   assert.doesNotMatch(result.text, /no settings write, no ownership ledger change/, 'no false zero-write claim')
 })
 
@@ -686,9 +698,9 @@ await checkAsync('O1 #3 (sync): second-gate skip carries the real migration-gate
     reloadMigration: async () => LEGACY_MIGRATION, // ...but it flips by the writer's second gate
   })
   assert.equal(result.reason, 'completed', 'skips are not failedRoutes')
-  assert.equal(result.write.routes.length, 3)
+  assert.equal(result.write.routes.length, 1)
   const skipped = result.write.routes.filter((r) => r.status === 'skipped')
-  assert.equal(skipped.length, 3, 'every route was skipped by the live gate')
+  assert.equal(skipped.length, 1, 'every planned route was skipped by the live gate')
   assert.ok(skipped.every((r) => r.reason.includes('migration gate: legacy-inline')), `real reason must pass through: ${JSON.stringify(skipped)}`)
   assert.ok(!skipped.some((r) => r.reason === 'route-authority'), 'no generic route-authority collapse')
   assert.match(result.text, /migration gate: legacy-inline/, 'report text carries the real reason')

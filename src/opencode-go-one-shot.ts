@@ -650,14 +650,16 @@ const CONFIRM_PROCEED = '执行迁移'
 const CONFIRM_CANCEL = '取消'
 
 /**
- * Slot summary INCLUDING the route field values (api/baseURL, review M8) —
- * the user approves the exact endpoints, not just route names.
+ * Slot summary INCLUDING the route field values (review M8) — with the
+ * catalog-reuse shape the written fields are displayName/apiKeyEnv only (the
+ * endpoint lives in pi-ai's builtin catalog; api/baseURL are stripped), plus
+ * an explicit marker for legacy routes this run will whole-section unset.
  */
 function slotSummary(plan: MigrationPlan): string {
   const slots = (['chat', 'msg', 'resp', 'google'] as GoRouteSlot[])
     .map((slot) => ({ slot, route: plan.routes.find((candidate) => candidate.slot === slot) }))
     .filter((item): item is { slot: GoRouteSlot; route: MigrationPlan['routes'][number] } => item.route !== undefined)
-    .map((item) => `${item.slot}→${item.route.route} (${item.route.fields.api}, ${item.route.fields.baseURL})`)
+    .map((item) => `${item.slot}→${item.route.route} (${item.route.fields.displayName}, ${item.route.fields.apiKeyEnv}${item.route.action === 'unset' ? ', 整段 unset' : ''})`)
   return slots.length > 0 ? slots.join('、') : '(no route changes)'
 }
 

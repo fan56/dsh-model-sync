@@ -211,49 +211,73 @@ const currentRoutesFrom = (settings, routes) => Object.fromEntries(routes.map((r
 }))
 
 // ---------------------------------------------------------------------------
-// 1. Three-route settings write (§9.1 / §2.1 / §6.2.2)
+// 1. Single-route settings write (0.12.0 catalog-reuse)
 // ---------------------------------------------------------------------------
 
-// O1-minimal (design change): `displayName` is a display field, not an identity
-// field. The writer's OWNED_FIELDS now matches the planner's OWNERSHIP_FIELDS
-// (api/baseURL/apiKeyEnv) — displayName is never written by the sync writer.
-// The original intent (all OWNED fields + models per route; msg /v1 trim) is
-// preserved; only the displayName expectation changed with the design.
-await checkAsync('write: 3 routes set ownership fields + models; displayName is never written; msg baseURL drops the trailing /v1', async () => {
+// Catalog-reuse: the writer owns ONLY `apiKeyEnv` + `models`. It must never
+// write `api`/`baseURL` (they switch the host from pi-ai's builtin catalog
+// provider — with its x-opencode-session wrapping — to the bare PROTOCOLS
+// implementation, causing HTTP 400) nor `displayName` (display-only).
+await checkAsync('write: one route sets apiKeyEnv + models; api/baseURL/displayName are never written', async () => {
   const entries = [chatEntry('hy4'), msgEntry('qwen4-max'), respEntry('grok-4.7')]
   const plan = planGoRoutes({ keyFingerprint: KEY, entries, currentRoutes: {}, ownership: {} })
   const settings = createMockSettings()
   const store = createMockStore()
   const out = await writeGoPlan(plan, deps(settings, store))
 
-  assert.deepEqual(out.writtenRoutes.slice().sort(), ['opencode-go', 'opencode-go-msg', 'opencode-go-resp'])
-  assert.equal(settings.mutations.length, 3)
-  for (const mutation of settings.mutations) {
-    const route = mutation.ops[0].path[1]
-    const paths = mutation.ops.map((op) => op.path.join('.'))
-    for (const field of ['api', 'baseURL', 'apiKeyEnv', 'models']) {
-      assert.ok(paths.includes(`providers.${route}.${field}`), `${route}.${field} missing`)
-    }
-    assert.ok(!paths.includes(`providers.${route}.displayName`), 'displayName is display-only, never writer-owned')
-    for (const op of mutation.ops) {
-      if (op.op === 'set' && op.path[2] === 'models') assert.ok(op.value.length > 0, 'never write models: []')
-    }
+  assert.deepEqual(out.writtenRoutes, ['opencode-go'])
+  assert.equal(settings.mutations.length, 1)
+  const mutation = settings.mutations[0]
+  const paths = mutation.ops.map((op) => op.path.join('.'))
+  for (const field of ['apiKeyEnv', 'models']) {
+    assert.ok(paths.includes(`providers.opencode-go.${field}`), `opencode-go.${field} missing`)
   }
-  const msg = settings.mutations.find((m) => m.ops[0].path[1] === 'opencode-go-msg')
-  assert.equal(msg.ops.find((op) => op.path[2] === 'api').value, 'anthropic-messages')
-  assert.equal(msg.ops.find((op) => op.path[2] === 'baseURL').value, 'https://opencode.ai/inference/go/anthropic')
-  const chat = settings.mutations.find((m) => m.ops[0].path[1] === 'opencode-go')
-  assert.equal(chat.ops.find((op) => op.path[2] === 'baseURL').value, CHAT_BASE)
+  for (const field of ['api', 'baseURL', 'displayName']) {
+    assert.ok(!paths.includes(`providers.opencode-go.${field}`), `${field} must never be written`)
+  }
+  const models = mutation.ops.find((op) => op.path[2] === 'models').value
+  assert.deepEqual(models.map((m) => m.id), ['grok-4.7', 'hy4', 'qwen4-max'])
+})
+
+await checkAsync('write: legacy api/baseURL on the target route are unset in the same mutate (catalog-reuse strip)', async () => {
+  const entry = chatEntry('hy4')
+  const plan = planGoRoutes({
+    keyFingerprint: KEY,
+    entries: [entry],
+    currentRoutes: {
+      'opencode-go': routeState([profile('old')], { api: 'openai-completions', baseURL: CHAT_BASE }),
+    },
+    ownership: {},
+  })
+  const settings = createMockSettings({
+    routes: {
+      'opencode-go': {
+        api: 'openai-completions', baseURL: CHAT_BASE, displayName: 'OpenCode Go',
+        apiKeyEnv: 'OPENCODE_GO_API_KEY', models: [profile('old')],
+      },
+    },
+  })
+  const out = await writeGoPlan(plan, deps(settings, createMockStore()))
+  assert.deepEqual(out.writtenRoutes, ['opencode-go'])
+  const mutation = settings.mutations[0]
+  const unsetFields = mutation.ops.filter((op) => op.op === 'unset').map((op) => op.path[2])
+  assert.deepEqual(unsetFields.sort(), ['api', 'baseURL'])
+  // displayName survives the strip untouched.
+  assert.equal(mutation.ops.some((op) => op.path[2] === 'displayName'), false)
+  assert.equal(settings.state.get('opencode-go').displayName, 'OpenCode Go')
+  assert.equal(settings.state.get('opencode-go').api, undefined)
+  assert.equal(settings.state.get('opencode-go').baseURL, undefined)
+  assert.equal(out.report.some((e) => e.code === 'legacy-fields-strip'), true)
 })
 
 await checkAsync('write: change-only when fields and profiles already match (profilesEqual gate)', async () => {
   const entry = chatEntry('hy4')
   const mapped = mapGoModelToProfile(entry)
-  const fields = planGoRouteFields('chat', [entry])
+  const fields = planGoRouteFields([entry])
   const settings = createMockSettings({
     routes: {
       'opencode-go': {
-        api: fields.api, baseURL: fields.baseURL, displayName: fields.displayName,
+        displayName: fields.displayName,
         apiKeyEnv: fields.apiKeyEnv, models: [structuredClone(mapped)],
       },
     },
@@ -270,25 +294,23 @@ await checkAsync('write: change-only when fields and profiles already match (pro
 })
 
 // ---------------------------------------------------------------------------
-// 2. route-conflict → skip, no rename, other routes proceed (§9.3 / V8)
+// 2. route-conflict → skip, no rename (§9.3 / V8); only apiKeyEnv conflicts
 // ---------------------------------------------------------------------------
 
 await checkAsync('conflict: planner-conflicted route is skipped without any mutate', async () => {
-  const entries = [chatEntry('hy4'), msgEntry('qwen4-max')]
+  const entries = [chatEntry('hy4')]
   const plan = planGoRoutes({
     keyFingerprint: KEY,
     entries,
     currentRoutes: {
-      'opencode-go': routeState([profile('old')], { api: 'anthropic-messages' }),
-      'opencode-go-msg': routeState([]),
+      'opencode-go': routeState([profile('old')], { apiKeyEnv: 'USER_KEY' }),
     },
     ownership: {},
   })
-  const settings = createMockSettings({ routes: { 'opencode-go': { api: 'anthropic-messages', models: [profile('old')] } } })
+  const settings = createMockSettings({ routes: { 'opencode-go': { apiKeyEnv: 'USER_KEY', models: [profile('old')] } } })
   const out = await writeGoPlan(plan, deps(settings, createMockStore()))
   assert.equal(out.routes.some((r) => r.route === 'opencode-go' && r.status === 'conflict'), true)
   assert.equal(out.writtenRoutes.includes('opencode-go'), false)
-  assert.equal(out.writtenRoutes.includes('opencode-go-msg'), true)
   for (const mutation of settings.mutations) {
     assert.equal(mutation.ops.some((op) => op.path[1] === 'opencode-go'), false)
   }
@@ -296,13 +318,33 @@ await checkAsync('conflict: planner-conflicted route is skipped without any muta
   assert.ok(conflictReport !== undefined)
 })
 
+await checkAsync('conflict: legacy api/baseURL values alone never conflict; they are stripped instead', async () => {
+  const entries = [chatEntry('hy4')]
+  const plan = planGoRoutes({
+    keyFingerprint: KEY,
+    entries,
+    currentRoutes: {
+      'opencode-go': routeState([profile('old')], { api: 'anthropic-messages', baseURL: MSG_BASE_OFFICIAL }),
+    },
+    ownership: {},
+  })
+  const settings = createMockSettings({
+    routes: { 'opencode-go': { api: 'anthropic-messages', baseURL: MSG_BASE_OFFICIAL, models: [profile('old')] } },
+  })
+  const out = await writeGoPlan(plan, deps(settings, createMockStore()))
+  assert.equal(out.routes.some((r) => r.status === 'conflict'), false)
+  assert.deepEqual(out.writtenRoutes, ['opencode-go'])
+  const mutation = settings.mutations[0]
+  assert.deepEqual(mutation.ops.filter((op) => op.op === 'unset').map((op) => op.path[2]).sort(), ['api', 'baseURL'])
+})
+
 // ---------------------------------------------------------------------------
 // 3. Empty route → whole-route unset, never `models: []` (§9.4 / V9)
 // ---------------------------------------------------------------------------
 
-await checkAsync('empty route: fully managed → unset providers.<route>, delete ledger, no models:[]', async () => {
+await checkAsync('empty route: fully managed legacy route → unset providers.<route>, delete ledger, no models:[]', async () => {
   const current = [profile('qwen4-max')]
-  const fields = planGoRouteFields('msg', [])
+  const fields = planGoRouteFields([])
   const ledgerKey = key('opencode-go-msg')
   const plan = planGoRoutes({
     keyFingerprint: KEY,
@@ -321,7 +363,7 @@ await checkAsync('empty route: fully managed → unset providers.<route>, delete
   const settings = createMockSettings({
     routes: {
       'opencode-go-msg': {
-        api: fields.api, baseURL: fields.baseURL, apiKeyEnv: fields.apiKeyEnv, models: structuredClone(current),
+        api: 'anthropic-messages', baseURL: MSG_BASE_OFFICIAL, apiKeyEnv: fields.apiKeyEnv, models: structuredClone(current),
       },
     },
   })
@@ -329,7 +371,7 @@ await checkAsync('empty route: fully managed → unset providers.<route>, delete
   const out = await writeGoPlan(plan, deps(settings, store))
   const msgMutation = settings.mutations.find((m) => m.ops.some((op) => op.path[1] === 'opencode-go-msg'))
   assert.deepEqual(msgMutation.ops, [{ op: 'unset', path: ['providers', 'opencode-go-msg'] }])
-  assert.deepEqual(out.writtenRoutes, ['opencode-go-msg', 'opencode-go'].slice().sort())
+  assert.deepEqual(out.writtenRoutes, ['opencode-go', 'opencode-go-msg'].slice().sort())
   assert.equal(store.data.has(ledgerKey), false)
   for (const mutation of settings.mutations) {
     for (const op of mutation.ops) {
@@ -610,22 +652,45 @@ await checkAsync('overrides: no store seam → route skipped, settings key left 
 // 8. Partial failure + revision conflict retry (§6.2.4 / §19)
 // ---------------------------------------------------------------------------
 
-await checkAsync('partial failure: one route rejected, other two written, ledger not advanced on failure', async () => {
-  const plan = planGoRoutes({
+/**
+ * A fully plugin-owned legacy route (0.11.x wrote it, every model's hash
+ * matches the ledger): the planner plans its whole-section unset.
+ */
+function ownedLegacyRouteFixture(entryId = 'qwen4-max') {
+  const current = [profile(entryId)]
+  const fields = planGoRouteFields([])
+  const ledgerKey = key('opencode-go-msg')
+  const planOwned = (extraCurrentRoutes = {}, extraOwnership = {}) => planGoRoutes({
     keyFingerprint: KEY,
-    entries: [chatEntry('hy4'), msgEntry('qwen4-max'), respEntry('grok-4.7')],
-    currentRoutes: {},
-    ownership: {},
+    entries: [chatEntry('hy4')],
+    currentRoutes: {
+      'opencode-go-msg': routeState(structuredClone(current)),
+      ...extraCurrentRoutes,
+    },
+    ownership: {
+      [ledgerKey]: {
+        routeFields: fields,
+        managed: { [entryId]: { hash: profileHash(current[0]) } },
+      },
+      ...extraOwnership,
+    },
   })
+  return { current, fields, ledgerKey, planOwned }
+}
+
+await checkAsync('partial failure: one route rejected, the other written, ledger not advanced on failure', async () => {
+  const legacy = ownedLegacyRouteFixture()
+  const plan = legacy.planOwned()
   const settings = createMockSettings({ throwFor: { 'opencode-go-msg': new Error('validation refused') } })
-  const store = createMockStore()
+  const store = createMockStore({
+    [legacy.ledgerKey]: { routeFields: legacy.fields, managed: { 'qwen4-max': { hash: profileHash(legacy.current[0]) } } },
+  })
   const out = await writeGoPlan(plan, deps(settings, store))
-  assert.equal(settings.mutations.length, 3, 'one isolated mutate per route')
-  assert.equal(out.writtenRoutes.length, 2)
+  assert.equal(settings.mutations.length, 2, 'one isolated mutate per route')
+  assert.equal(out.writtenRoutes.length, 1)
   assert.deepEqual(out.failedRoutes.map((f) => f.route), ['opencode-go-msg'])
-  assert.equal(store.data.has(key('opencode-go-msg')), false)
   assert.equal(store.data.has(key('opencode-go')), true)
-  assert.equal(store.data.has(key('opencode-go-resp')), true)
+  assert.equal(store.data.has(legacy.ledgerKey), true, 'failed route keeps its ledger (unset never ran)')
 })
 
 await checkAsync('conflict: SETTINGS_CONFLICT re-reads revision and retries exactly once', async () => {
@@ -657,7 +722,7 @@ await checkAsync('conflict: a second conflict is reported as failed, not retried
 await checkAsync('guard (N1): stale expectedRevision at writer entry → abandon whole round, zero writes', async () => {
   const plan = planGoRoutes({
     keyFingerprint: KEY,
-    entries: [chatEntry('hy4'), msgEntry('qwen4-max'), respEntry('grok-4.7')],
+    entries: [chatEntry('hy4')],
     currentRoutes: {},
     ownership: {},
   })
@@ -669,7 +734,7 @@ await checkAsync('guard (N1): stale expectedRevision at writer entry → abandon
   assert.deepEqual(out.failedRoutes, [])
   assert.equal(settings.mutations.length, 0, 'no settings mutate at all')
   assert.equal(store.writes.length, 0, 'no ledger write')
-  assert.equal(out.routes.length, 3)
+  assert.equal(out.routes.length, 1)
   assert.ok(out.routes.every((r) => r.reason === 'settings-changed-during-sync'))
   assert.ok(out.report.some((e) => e.code === 'settings-changed-during-sync'))
 })
@@ -714,12 +779,13 @@ await checkAsync('guard (N1): SETTINGS_CONFLICT after the freshness check → ab
 
 await checkAsync('guard (N1 residual): user edit between mutate() and the post-mutate re-read abandons the round, keeps the edit and writes nothing more', async () => {
   const userModel = { id: 'user-saved-after-write', name: 'user' }
+  const legacy = ownedLegacyRouteFixture()
   let edits = 0
   const settings = createMockSettings({
     revision: 1,
     afterMutate: async ({ state, bumpRevision }) => {
-      // Our chat ops are already committed and the revision advanced, but
-      // mutate() has not returned yet: the exact residual window under test.
+      // Our managed-route ops are already committed and the revision advanced,
+      // but mutate() has not returned yet: the exact residual window under test.
       edits += 1
       state.set('opencode-go-msg', {
         apiKeyEnv: 'OPENCODE_GO_API_KEY',
@@ -730,12 +796,7 @@ await checkAsync('guard (N1 residual): user edit between mutate() and the post-m
       bumpRevision() // the user's edit bumps revision again
     },
   })
-  const plan = planGoRoutes({
-    keyFingerprint: KEY,
-    entries: [chatEntry('hy4'), msgEntry('qwen4-max'), respEntry('grok-4.7')],
-    currentRoutes: {},
-    ownership: {},
-  })
+  const plan = legacy.planOwned()
   const store = createMockStore()
   const out = await writeGoPlan(plan, deps(settings, store, { expectedRevision: 1 }))
 
@@ -745,34 +806,38 @@ await checkAsync('guard (N1 residual): user edit between mutate() and the post-m
   assert.equal(settings.mutations.length, 1, 'zero additional settings writes')
   assert.equal(store.writes.length, 0, 'no ledger write after the abandoned mutate')
   assert.deepEqual(settings.state.get('opencode-go-msg').models, [userModel], 'user edit preserved byte-for-byte')
-  assert.equal(settings.state.has('opencode-go-resp'), false, 'later routes untouched')
   assert.equal(out.routes.find((r) => r.route === 'opencode-go-msg').reason, 'settings-changed-during-sync')
-  assert.equal(out.routes.find((r) => r.route === 'opencode-go-resp').reason, 'settings-changed-during-sync')
   const report = out.report.find((e) => e.code === 'settings-changed-during-sync')
   assert.ok(report)
   assert.match(report.message, /already written: \[opencode-go\]/, 'landed route reported honestly')
-  assert.match(report.message, /discarded \(no settings write\): \[opencode-go-msg, opencode-go-resp\]/)
+  assert.match(report.message, /discarded \(no settings write\): \[opencode-go-msg\]/)
 })
 
-await checkAsync('guard (N1 residual): no mid-window edit lets all three routes write; the next round is idempotent', async () => {
+await checkAsync('guard (N1 residual): no mid-window edit lets both routes write; the next round is idempotent', async () => {
+  const legacy = ownedLegacyRouteFixture()
   const settings = createMockSettings({ revision: 1 })
   const store = createMockStore()
-  const plan = planGoRoutes({
-    keyFingerprint: KEY,
-    entries: [chatEntry('hy4'), msgEntry('qwen4-max'), respEntry('grok-4.7')],
-    currentRoutes: {},
-    ownership: {},
-  })
+  const plan = legacy.planOwned()
   const first = await writeGoPlan(plan, deps(settings, store, { expectedRevision: 1 }))
   assert.equal(first.settingsChanged, undefined, 'clean round is not abandoned')
-  assert.deepEqual([...first.writtenRoutes].sort(), ['opencode-go', 'opencode-go-msg', 'opencode-go-resp'])
-  assert.equal(settings.mutations.length, 3, 'one mutate per route')
-  assert.equal(store.writes.length, 3, 'one ledger commit per route')
+  assert.deepEqual([...first.writtenRoutes].sort(), ['opencode-go', 'opencode-go-msg'])
+  assert.equal(settings.mutations.length, 2, 'one mutate per route')
+  assert.equal(store.writes.length, 2, 'managed route commits a ledger entry; the unset legacy route deletes its key')
 
-  const second = await writeGoPlan(plan, deps(settings, store, { expectedRevision: settings.revision }))
+  // Round 2 mirrors production: the plan is REBUILT from fresh currentRoutes,
+  // so the already-unset legacy route is no longer planned at all.
+  const secondPlan = legacy.planOwned({}, {})
+  const fresh = planGoRoutes({
+    keyFingerprint: KEY,
+    entries: [chatEntry('hy4')],
+    currentRoutes: currentRoutesFrom(settings, ['opencode-go', 'opencode-go-msg']),
+    ownership: structuredClone(Object.fromEntries(store.data)),
+  })
+  void secondPlan
+  const second = await writeGoPlan(fresh, deps(settings, store, { expectedRevision: settings.revision }))
   assert.equal(second.settingsChanged, undefined)
   assert.ok(second.routes.every((r) => r.status === 'no-change'))
-  assert.equal(settings.mutations.length, 3, 'idempotent: no new settings mutate')
+  assert.equal(settings.mutations.length, 2, 'idempotent: no new settings mutate')
 })
 
 // ---------------------------------------------------------------------------
@@ -797,20 +862,17 @@ await checkAsync('second gate: canWrite=false before the only mutate → zero wr
 })
 
 await checkAsync('second gate: state flips mid-round → only the first route writes, rest skipped', async () => {
-  const plan = planGoRoutes({
-    keyFingerprint: KEY,
-    entries: [chatEntry('hy4'), msgEntry('qwen4-max'), respEntry('grok-4.7')],
-    currentRoutes: {}, ownership: {},
-  })
+  const legacy = ownedLegacyRouteFixture()
+  const plan = legacy.planOwned()
   const settings = createMockSettings()
   const store = createMockStore()
   let calls = 0
   const out = await writeGoPlan(plan, deps(settings, store, {
     canWrite: () => { calls += 1; return calls === 1 }, // live status flips to drifted
   }))
-  assert.equal(calls, 3, 'one gate check per route')
+  assert.equal(calls, 2, 'one gate check per route')
   assert.deepEqual(out.writtenRoutes, ['opencode-go'], 'only the route checked before the flip wrote')
-  assert.equal(out.routes.filter((r) => r.reason === 'route-authority').length, 2)
+  assert.equal(out.routes.filter((r) => r.reason === 'route-authority').length, 1)
 })
 
 await checkAsync('second gate: canWrite-unavailable is fail-closed and reported distinctly', async () => {
@@ -838,20 +900,19 @@ await checkAsync('second gate: SETTINGS_CONFLICT retry re-runs canWrite before t
 })
 
 await checkAsync('fingerprint: onOwnWrite only after settings+ledger success, per-route on partial failure', async () => {
-  const plan = planGoRoutes({
-    keyFingerprint: KEY,
-    entries: [chatEntry('hy4'), msgEntry('qwen4-max'), respEntry('grok-4.7')],
-    currentRoutes: {}, ownership: {},
-  })
+  const legacy = ownedLegacyRouteFixture()
+  const plan = legacy.planOwned()
   const settings = createMockSettings({ throwFor: { 'opencode-go-msg': new Error('validation refused') } })
-  const store = createMockStore()
+  const store = createMockStore({
+    [legacy.ledgerKey]: { routeFields: legacy.fields, managed: { 'qwen4-max': { hash: profileHash(legacy.current[0]) } } },
+  })
   const owned = []
   const out = await writeGoPlan(plan, deps(settings, store, {
     onOwnWrite: (route, ids) => { owned.push({ route, ids }) },
   }))
-  assert.equal(out.writtenRoutes.length, 2)
-  assert.deepEqual(owned.map((e) => e.route).sort(), ['opencode-go', 'opencode-go-resp'])
-  assert.ok(owned.every((e) => e.ids.length === 1), 'managed ids recorded from the committed ledger')
+  assert.equal(out.writtenRoutes.length, 1)
+  assert.deepEqual(owned.map((e) => e.route).sort(), ['opencode-go'])
+  assert.ok(owned[0].ids.length >= 1, 'managed ids recorded from the committed ledger')
   assert.ok(!owned.some((e) => e.route === 'opencode-go-msg'), 'failed route never updates the fingerprint')
 })
 
@@ -927,7 +988,7 @@ const assertMigrationFields = (entry, expected, label) => {
 
 await checkAsync('ledger: no-change round inherits migration-owned fields byte-for-byte', async () => {
   const mapped = mapGoModelToProfile(chatEntry('hy4'))
-  const fields = planGoRouteFields('chat', [chatEntry('hy4')])
+  const fields = planGoRouteFields([chatEntry('hy4')])
   const ledgerKey = key('opencode-go')
   const migration = MIGRATION_FIELDS()
   const store = createMockStore({
@@ -960,7 +1021,7 @@ await checkAsync('ledger: no-change round inherits migration-owned fields byte-f
 
 await checkAsync('ledger: model-write round (upstream add) inherits migration-owned fields byte-for-byte', async () => {
   const legacy = profile('legacy-extra')
-  const fields = planGoRouteFields('chat', [chatEntry('hy4')])
+  const fields = planGoRouteFields([chatEntry('hy4')])
   const ledgerKey = key('opencode-go')
   const migration = MIGRATION_FIELDS()
   const store = createMockStore({ [ledgerKey]: { routeFields: fields, managed: {}, ...migration } })
@@ -1030,18 +1091,25 @@ check('moved: a confirmed deletion plus add reports a plain move (no pending lab
   assert.equal(out[0].message.includes('pending'), false)
 })
 
-await checkAsync('moved: end-to-end move report from the writer is associated', async () => {
+await checkAsync('moved: single-route plan adds the id to the managed route and unsets the superseded legacy route (no cross-route move rows)', async () => {
   const keep = profile('keep-a')
   const moved = profile('qwen4-max')
   const currentChat = [keep, moved]
   const ledgerKey = key('opencode-go')
+  const msgLedgerKey = key('opencode-go-msg')
   const settings = createMockSettings({
-    routes: { 'opencode-go': { models: structuredClone(currentChat) } },
+    routes: {
+      'opencode-go': { models: structuredClone(currentChat) },
+      'opencode-go-msg': { models: [structuredClone(moved)] },
+    },
   })
   const plan = planGoRoutes({
     keyFingerprint: KEY,
     entries: [chatEntry('keep-a'), msgEntry('qwen4-max')],
-    currentRoutes: { 'opencode-go': routeState(structuredClone(currentChat)) },
+    currentRoutes: {
+      'opencode-go': routeState(structuredClone(currentChat)),
+      'opencode-go-msg': routeState([structuredClone(moved)]),
+    },
     ownership: {
       [ledgerKey]: {
         managed: {
@@ -1049,10 +1117,16 @@ await checkAsync('moved: end-to-end move report from the writer is associated', 
           'qwen4-max': { hash: profileHash(moved) },
         },
       },
+      [msgLedgerKey]: {
+        routeFields: planGoRouteFields([]),
+        managed: { 'qwen4-max': { hash: profileHash(moved) } },
+      },
     },
   })
   const out = await writeGoPlan(plan, deps(settings, createMockStore()))
-  assert.equal(out.report.some((e) => e.code === 'moved'), true)
+  assert.equal(out.report.some((e) => e.code === 'moved'), false, 'single-route topology has no cross-route moves')
+  assert.equal(out.report.some((e) => e.code === 'unset-legacy-route'), true)
+  assert.ok(out.report.some((e) => e.code === 'overwrote-managed' && e.id === 'qwen4-max'), 'the id refreshes on the managed route')
 })
 
 // ---------------------------------------------------------------------------
@@ -1225,7 +1299,7 @@ await checkAsync('N4: plain-object lock error is readable (no [object Object]) a
 await checkAsync('O1 #9: a displayName-only drift is a no-change; identity fields are never rewritten', async () => {
   const entry = chatEntry('hy4')
   const mapped = mapGoModelToProfile(entry)
-  const fields = planGoRouteFields('chat', [entry])
+  const fields = planGoRouteFields([entry])
   const settings = createMockSettings({
     routes: {
       'opencode-go': {
@@ -1275,8 +1349,8 @@ await checkAsync('O1 #3: second-gate skip carries the real routeWriter reason (n
 })
 
 await checkAsync('O1 #6 (S7): abandon after an earlier landed route lists written vs discarded, not "zero writes"', async () => {
-  const entries = [chatEntry('hy4'), msgEntry('qwen4-max')]
-  const plan = planGoRoutes({ keyFingerprint: KEY, entries, currentRoutes: {}, ownership: {} })
+  const legacy = ownedLegacyRouteFixture()
+  const plan = legacy.planOwned()
   const settings = createMockSettings()
   const store = createMockStore()
   let bumped = false
@@ -1325,7 +1399,7 @@ await checkAsync('O1 #1: a migration record persist failure is visible (record g
 function noChangeFixture() {
   const entry = chatEntry('hy4')
   const mapped = mapGoModelToProfile(entry)
-  const fields = planGoRouteFields('chat', [entry])
+  const fields = planGoRouteFields([entry])
   const settings = createMockSettings({
     routes: {
       'opencode-go': {

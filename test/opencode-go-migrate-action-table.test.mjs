@@ -256,23 +256,26 @@ await checkAsync('2. adopt: KEEP row (pinned user id) survives apply unchanged',
 })
 
 // ---------------------------------------------------------------------------
-// 3. pinned via config path → the id lives on BOTH the old and target route
+// 3. pinned via config path → the id lives on BOTH the legacy and target route
 // ---------------------------------------------------------------------------
 await checkAsync('3. pinned via config path: old copy kept AND copy added to official route', async () => {
-  const initial = structuredClone(LEGACY_CHAT)
-  initial.models.push({ id: 'qwen4-max', name: 'user-pinned-qwen', input: ['text'] })
   const h = createHarness({
-    initialRoutes: { 'opencode-go': initial },
+    initialRoutes: {
+      'opencode-go': structuredClone(LEGACY_CHAT),
+      // The pinned id sits on a legacy protocol route: its copy is kept there
+      // AND a managed official copy is added to the single managed route.
+      'opencode-go-msg': { models: [{ id: 'qwen4-max', name: 'user-pinned-qwen', input: ['text'] }] },
+    },
     configOverrides: { go: { pinnedModels: ['qwen4-max'] } },
   })
   const planText = (await h.invoke('migrate plan')).text
-  assert.match(planText, /KEEP\s+opencode-go\/qwen4-max.*\[pinned\]/, 'old copy forced keep')
-  assert.match(planText, /ADD\s+opencode-go-msg\/qwen4-max.*\[pinned\]/, 'desired id added to target route')
+  assert.match(planText, /KEEP\s+opencode-go-msg\/qwen4-max.*\[pinned\]/, 'old copy forced keep')
+  assert.match(planText, /ADD\s+opencode-go\/qwen4-max.*\[pinned\]/, 'desired id added to target route')
   const plan = parsePlan(planText)
   const applied = await h.invoke(`migrate apply --plan ${plan.planHash} --confirm ${plan.confirmCode} --ack-managed`)
   assert.equal(applied.kind, 'success', applied.text)
-  assert.ok(idsOf(h, 'opencode-go').includes('qwen4-max'), 'old route still has the pinned id')
-  assert.ok(idsOf(h, 'opencode-go-msg').includes('qwen4-max'), 'target route also has the pinned id')
+  assert.ok(idsOf(h, 'opencode-go-msg').includes('qwen4-max'), 'old route still has the pinned id')
+  assert.ok(idsOf(h, 'opencode-go').includes('qwen4-max'), 'target route also has the pinned id')
   h.dispose()
 })
 
@@ -371,7 +374,7 @@ await checkAsync('7. every plan row matches the settings outcome; UPDATE writes 
   assert.ok(update, 'plan contains an UPDATE row for the user-edited id')
   assert.equal(update.id, 'deepseek-v4.1-flash')
   assert.equal(update.before?.name, 'USER EDITED VALUE', 'before value captured')
-  assert.match(plan.managedAfterMigration, /opencode-go-msg: qwen4-max/, 'managed notice lists actual managed ids')
+  assert.match(plan.managedAfterMigration, /opencode-go: grok-4\.7, qwen4-max/, 'managed notice lists actual managed ids')
   assert.doesNotMatch(plan.managedAfterMigration, /deepseek-v4.1-flash/, 'drifted id NOT advertised as managed')
 
   const beforeById = new Map(initial.models.map((m) => [m.id, m]))
@@ -432,10 +435,11 @@ await checkAsync('8. conservative apply: ledger contains only ids actually writt
       `${key}: managed == ids actually written`)
   }
   const chatEntry = [...h.ownership.data.entries()].find(([k]) => k.startsWith('opencode-go#'))?.[1]
-  assert.deepEqual(Object.keys(chatEntry.managed), ['deepseek-v4.1-flash'], 'user-extra id NOT managed')
-  assert.deepEqual(h.migrationStore.record.appliedManagedIds['opencode-go'], ['deepseek-v4.1-flash'])
-  assert.deepEqual(h.migrationStore.record.appliedManagedIds['opencode-go-msg'], ['qwen4-max'])
-  assert.deepEqual(h.migrationStore.record.appliedManagedIds['opencode-go-resp'], ['grok-4.7'])
+  assert.deepEqual(Object.keys(chatEntry.managed).sort(), ['deepseek-v4.1-flash', 'grok-4.7', 'qwen4-max'],
+    'the three official adds are managed; the user-extra id is NOT')
+  assert.equal(Object.hasOwn(h.migrationStore.record.appliedManagedIds, 'opencode-go-msg'), false,
+    'no legacy route ledger entry (single-route topology)')
+  assert.deepEqual(h.migrationStore.record.appliedManagedIds['opencode-go'], ['deepseek-v4.1-flash', 'grok-4.7', 'qwen4-max'])
   h.dispose()
 })
 
@@ -474,8 +478,10 @@ await checkAsync('9. adopt-disabled: plan labelled, --adopt refused with zero wr
 const _seed = createHarness({ initialRoutes: { 'opencode-go': structuredClone(LEGACY_CHAT) } })
 const SEED_PLAN = buildPlan(directDeps(_seed))
 _seed.dispose()
+// 0.12.0 single-route plan: one planned route whose desired = ALL official ids.
 const FIELDS = Object.fromEntries(SEED_PLAN.routes.map((r) => [r.route, r.fields]))
-const OFFICIAL_PROFILE = Object.fromEntries(SEED_PLAN.routes.map((r) => [r.route, r.desired[0]]))
+const DESIRED = SEED_PLAN.routes[0].desired
+const OFFICIAL_BY_ID = Object.fromEntries(DESIRED.map((p) => [p.id, structuredClone(p)]))
 const CUSTOM = { id: 'custom-test-model', name: 'custom-test-model', input: ['text'] }
 const routeOf = (route, models) => ({ ...FIELDS[route], models: structuredClone(models) })
 
@@ -559,7 +565,7 @@ await checkAsync('N1b. non-zero apply count equals the actual number of written 
   const count = Number(/migrate apply: (\d+) routes written/.exec(applied.text)?.[1])
   const wroteRows = applied.text.split('\n').filter((line) => /^\s{2}\S+: wrote$/.test(line)).length
   assert.equal(count, wroteRows, 'headline count == number of wrote rows')
-  assert.equal(count, 3, 'three routes actually written')
+  assert.equal(count, 1, 'the managed route is actually written (single-route topology)')
   assert.equal(h.settings.mutations.length, count, 'headline count == actual settings mutations')
   h.dispose()
 })
@@ -569,9 +575,7 @@ await checkAsync('N2a. add to empty route: managed in all four surfaces', async 
   await runManagedScenario({
     initialRoutes: { 'opencode-go': structuredClone(LEGACY_CHAT) },
     expected: {
-      'opencode-go': ['deepseek-v4.1-flash'],
-      'opencode-go-msg': ['qwen4-max'],
-      'opencode-go-resp': ['grok-4.7'],
+      'opencode-go': ['deepseek-v4.1-flash', 'grok-4.7', 'qwen4-max'],
     },
     extraAssert: ({ result }) => {
       for (const a of result.actions.filter((x) => x.op === 'add')) {
@@ -581,20 +585,22 @@ await checkAsync('N2a. add to empty route: managed in all four surfaces', async 
   })
 })
 
-await checkAsync('N2b. move to empty target: destination manages the id in all four surfaces', async () => {
+await checkAsync('N2b. move off a legacy route onto the managed route: destination manages the id; emptied legacy route is unset', async () => {
   await runManagedScenario({
-    initialRoutes: { 'opencode-go': routeOf('opencode-go', [structuredClone(OFFICIAL_PROFILE['opencode-go-msg']), CUSTOM]) },
+    initialRoutes: {
+      'opencode-go': routeOf('opencode-go', [structuredClone(CUSTOM)]),
+      'opencode-go-msg': { models: [structuredClone(OFFICIAL_BY_ID['qwen4-max'])] },
+    },
     adopt: true,
     expected: {
-      'opencode-go': ['deepseek-v4.1-flash'],
-      'opencode-go-msg': ['qwen4-max'],
-      'opencode-go-resp': ['grok-4.7'],
+      'opencode-go': ['deepseek-v4.1-flash', 'grok-4.7', 'qwen4-max'],
     },
     extraAssert: ({ h, result }) => {
-      const move = result.actions.find((a) => a.op === 'move' && a.to === 'opencode-go-msg')
-      assert.equal(move?.status, 'applied', 'move onto empty target applied')
-      assert.ok(idsOf(h, 'opencode-go-msg').includes('qwen4-max'), 'target holds the moved id')
-      assert.ok(!idsOf(h, 'opencode-go').includes('qwen4-max'), 'source copy removed')
+      const move = result.actions.find((a) => a.op === 'move' && a.to === 'opencode-go')
+      assert.equal(move?.status, 'applied', 'move onto the managed route applied')
+      assert.ok(idsOf(h, 'opencode-go').includes('qwen4-max'), 'target holds the moved id')
+      assert.equal(idsOf(h, 'opencode-go-msg').length, 0, 'emptied legacy route whole-section unset')
+      assert.equal(h.settings.state.has('opencode-go-msg'), false, 'legacy section removed, never models:[]')
     },
   })
 })
@@ -602,17 +608,15 @@ await checkAsync('N2b. move to empty target: destination manages the id in all f
 await checkAsync('N2c. move to existing same value: id adopted into ledger, four surfaces agree', async () => {
   await runManagedScenario({
     initialRoutes: {
-      'opencode-go': routeOf('opencode-go', [structuredClone(OFFICIAL_PROFILE['opencode-go-msg']), CUSTOM]),
-      'opencode-go-msg': routeOf('opencode-go-msg', [structuredClone(OFFICIAL_PROFILE['opencode-go-msg'])]),
+      'opencode-go': routeOf('opencode-go', [structuredClone(OFFICIAL_BY_ID['qwen4-max']), structuredClone(CUSTOM)]),
+      'opencode-go-msg': { models: [structuredClone(OFFICIAL_BY_ID['qwen4-max'])] },
     },
     adopt: true,
     expected: {
-      'opencode-go': ['deepseek-v4.1-flash'],
-      'opencode-go-msg': ['qwen4-max'],
-      'opencode-go-resp': ['grok-4.7'],
+      'opencode-go': ['deepseek-v4.1-flash', 'grok-4.7', 'qwen4-max'],
     },
     extraAssert: ({ result }) => {
-      const move = result.actions.find((a) => a.op === 'move' && a.to === 'opencode-go-msg')
+      const move = result.actions.find((a) => a.op === 'move' && a.to === 'opencode-go')
       assert.equal(move?.status, 'kept', 'move onto identical target is an adoption, not a write')
       assert.match(move?.reason ?? '', /adopted into ledger/)
     },
@@ -620,60 +624,55 @@ await checkAsync('N2c. move to existing same value: id adopted into ledger, four
 })
 
 await checkAsync('N2d. move to existing DIFFERENT value: NOT managed in plan text, result, ledger or appliedManagedIds', async () => {
-  const userEdited = { ...structuredClone(OFFICIAL_PROFILE['opencode-go-msg']), name: 'USER-MODIFIED-COPY' }
+  const userEdited = { ...structuredClone(OFFICIAL_BY_ID['qwen4-max']), name: 'USER-MODIFIED-COPY' }
   const { plan, result, appliedManagedIds } = await runManagedScenario({
     initialRoutes: {
-      'opencode-go': routeOf('opencode-go', [structuredClone(OFFICIAL_PROFILE['opencode-go-msg']), CUSTOM]),
-      'opencode-go-msg': routeOf('opencode-go-msg', [userEdited]),
+      'opencode-go': routeOf('opencode-go', [userEdited, structuredClone(CUSTOM)]),
+      'opencode-go-msg': { models: [structuredClone(OFFICIAL_BY_ID['qwen4-max'])] },
     },
     adopt: true,
     expected: {
-      'opencode-go': ['deepseek-v4.1-flash'],
-      'opencode-go-msg': [],
-      'opencode-go-resp': ['grok-4.7'],
+      'opencode-go': ['deepseek-v4.1-flash', 'grok-4.7'],
     },
     extraAssert: ({ h }) => {
-      assert.ok(idsOf(h, 'opencode-go-msg').includes('qwen4-max'), 'target still has the id')
-      const kept = h.settings.state.get('opencode-go-msg').models.find((m) => m.id === 'qwen4-max')
+      const kept = h.settings.state.get('opencode-go').models.find((m) => m.id === 'qwen4-max')
       assert.equal(kept.name, 'USER-MODIFIED-COPY', 'user value not overwritten')
-      assert.ok(!idsOf(h, 'opencode-go').includes('qwen4-max'), 'source copy still removed')
     },
   })
 
   // The plan must NOT advertise the id as managed even though its move row is
   // flagged managed:true at plan-build time — apply cannot claim it.
-  assert.ok(!((parseManagedNotice(plan)['opencode-go-msg'] ?? []).includes('qwen4-max')),
+  assert.ok(!((parseManagedNotice(plan)['opencode-go'] ?? []).includes('qwen4-max')),
     'plan notice excludes the differently-valued target id')
-  assert.ok(plan.idActions.some((a) => a.op === 'update' && a.id === 'qwen4-max' && a.route === 'opencode-go-msg'),
+  assert.ok(plan.idActions.some((a) => a.op === 'update' && a.id === 'qwen4-max' && a.route === 'opencode-go'),
     'update row exists for the user-edited target')
-  const moveRow = plan.idActions.find((a) => a.op === 'move' && a.id === 'qwen4-max' && a.to === 'opencode-go-msg')
+  const moveRow = plan.idActions.find((a) => a.op === 'move' && a.id === 'qwen4-max' && a.to === 'opencode-go')
   assert.ok(moveRow !== undefined)
   assert.notEqual(moveRow.managed, true, 'per-id move row no longer claims [managed]')
   const update = result.actions.find((a) => a.op === 'update' && a.id === 'qwen4-max')
   assert.equal(update?.status, 'skipped', 'update row is a no-op')
-  const move = result.actions.find((a) => a.op === 'move' && a.id === 'qwen4-max' && a.to === 'opencode-go-msg')
+  const move = result.actions.find((a) => a.op === 'move' && a.id === 'qwen4-max' && a.to === 'opencode-go')
   assert.equal(move?.status, 'skipped', 'move onto a different-valued target is not applied')
   assert.match(move?.reason ?? '', /not managed/)
   assert.ok(!Object.values(appliedManagedIds).some((ids) => ids.includes('qwen4-max')),
     'appliedManagedIds never claims the differently-valued id')
 })
 
-await checkAsync('N2e. pinned: old copy kept as user-owned, target copy managed in all four surfaces', async () => {
+await checkAsync('N2e. pinned: legacy copy kept as user-owned, target copy managed in all four surfaces', async () => {
   await runManagedScenario({
     initialRoutes: {
-      'opencode-go': routeOf('opencode-go', [{ ...structuredClone(OFFICIAL_PROFILE['opencode-go-msg']), name: 'USER-PINNED' }, CUSTOM]),
+      'opencode-go': routeOf('opencode-go', [structuredClone(CUSTOM)]),
+      'opencode-go-msg': { models: [{ ...structuredClone(OFFICIAL_BY_ID['qwen4-max']), name: 'USER-PINNED' }] },
     },
     pinnedModels: ['qwen4-max'],
     expected: {
-      'opencode-go': ['deepseek-v4.1-flash'],
-      'opencode-go-msg': ['qwen4-max'],
-      'opencode-go-resp': ['grok-4.7'],
+      'opencode-go': ['deepseek-v4.1-flash', 'grok-4.7', 'qwen4-max'],
     },
     extraAssert: ({ h }) => {
-      const oldCopy = h.settings.state.get('opencode-go').models.find((m) => m.id === 'qwen4-max')
-      assert.equal(oldCopy?.name, 'USER-PINNED', 'pinned old copy kept as-is')
-      const newCopy = h.settings.state.get('opencode-go-msg').models.find((m) => m.id === 'qwen4-max')
-      assert.equal(newCopy?.name, OFFICIAL_PROFILE['opencode-go-msg'].name, 'target copy is the official value')
+      const oldCopy = h.settings.state.get('opencode-go-msg').models.find((m) => m.id === 'qwen4-max')
+      assert.equal(oldCopy?.name, 'USER-PINNED', 'pinned legacy copy kept as-is')
+      const newCopy = h.settings.state.get('opencode-go').models.find((m) => m.id === 'qwen4-max')
+      assert.equal(newCopy?.name, OFFICIAL_BY_ID['qwen4-max'].name, 'target copy is the official value')
     },
   })
 })
@@ -681,19 +680,17 @@ await checkAsync('N2e. pinned: old copy kept as user-owned, target copy managed 
 await checkAsync('N2f. keep (already official): id adopted into ledger even with zero settings ops on that route', async () => {
   await runManagedScenario({
     initialRoutes: {
-      'opencode-go': routeOf('opencode-go', [structuredClone(OFFICIAL_PROFILE['opencode-go']), CUSTOM]),
+      'opencode-go': routeOf('opencode-go', [structuredClone(OFFICIAL_BY_ID['deepseek-v4.1-flash']), structuredClone(CUSTOM)]),
     },
     expected: {
-      'opencode-go': ['deepseek-v4.1-flash'],
-      'opencode-go-msg': ['qwen4-max'],
-      'opencode-go-resp': ['grok-4.7'],
+      'opencode-go': ['deepseek-v4.1-flash', 'grok-4.7', 'qwen4-max'],
     },
     extraAssert: ({ plan, result }) => {
       const keep = plan.idActions.find((a) => a.op === 'keep' && a.id === 'deepseek-v4.1-flash')
       assert.equal(keep?.managed, true, 'keep row managed:true')
       const keepResult = result.actions.find((a) => a.op === 'keep' && a.id === 'deepseek-v4.1-flash')
       assert.equal(keepResult?.status, 'kept')
-      assert.equal(result.routes.find((r) => r.route === 'opencode-go')?.status, 'skipped', 'no settings write on chat')
+      assert.equal(result.routes.find((r) => r.route === 'opencode-go')?.status, 'wrote', 'settings written for the two adds')
     },
   })
 })

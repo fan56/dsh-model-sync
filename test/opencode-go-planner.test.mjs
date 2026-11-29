@@ -1,4 +1,6 @@
 // P1a offline tests: config schema defaults + pure route planner.
+// 0.12.0 single-route (catalog-reuse) shape: one managed route receives ALL
+// official entries; legacy protocol routes are cleanup targets.
 // All fixtures are in-memory; no network, settings, credentials or timers.
 
 import assert from 'node:assert/strict'
@@ -11,9 +13,9 @@ import {
 } from '../lib/opencode-go-source.js'
 import { deriveKeyRef } from '../lib/route-credential.js'
 import {
-  GO_BASE_URL_BY_SLOT,
+  GO_LEGACY_ROUTE_FIELDS,
+  GO_DISPLAY_NAME,
   goOwnershipKey,
-  normalizeGoBaseUrl,
   planGoRouteFields,
   planGoRoutes,
   profileHash,
@@ -38,7 +40,6 @@ const check = (name, fn) => {
 
 const CHAT_BASE = 'https://opencode.ai/inference/go/openai/v1'
 const MSG_BASE_OFFICIAL = 'https://opencode.ai/inference/go/anthropic/v1'
-const RESP_BASE = 'https://opencode.ai/inference/go/openai/v1'
 const GOOGLE_BASE = 'https://opencode.ai/inference/go/google/v1beta'
 
 const record = (id, protocols, options = {}) => ({
@@ -54,7 +55,7 @@ const record = (id, protocols, options = {}) => ({
 
 const chatEntry = (id) => record(id, ['chat-completions'], { baseUrls: { 'chat-completions': CHAT_BASE } })
 const msgEntry = (id) => record(id, ['messages'], { baseUrls: { messages: MSG_BASE_OFFICIAL } })
-const respEntry = (id) => record(id, ['responses'], { baseUrls: { responses: RESP_BASE } })
+const respEntry = (id) => record(id, ['responses'], { baseUrls: { responses: CHAT_BASE } })
 const googleEntry = (id) => record(id, ['interactions'], { baseUrls: { interactions: GOOGLE_BASE } })
 
 const profile = (id) => ({ id, name: id })
@@ -92,9 +93,6 @@ check('schema: go write-side defaults and route ids', () => {
   assert.equal(config.opencode.go.routes.resp.get(), 'opencode-go-resp')
   assert.equal(config.opencode.go.routes.google.get(), 'opencode-go-google')
   assert.equal(config.opencode.go.confirmRemovals.get(), 2)
-  // compatEnrichment was removed in P1b: the go source has no compat field and
-  // the design's only compat source (pi.dev) is not part of P1 — it was dead
-  // config, not a delayed feature.
   assert.equal('compatEnrichment' in config.opencode.go, false)
 })
 
@@ -118,109 +116,91 @@ check('schema: user overrides win, unspecified leaves keep defaults', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Grouping branches (§6.2.3)
+// Single-route topology (0.12.0 catalog-reuse)
 // ---------------------------------------------------------------------------
 
-check('grouping: chat-completions wins over another protocol', () => {
-  const result = plan([record('multi', ['messages', 'chat-completions'], { recommendedProtocol: 'messages' })])
-  const chat = result.routes.find((route) => route.slot === 'chat')
-  assert.deepEqual(chat.models.map((model) => model.id), ['multi'])
-  assert.equal(result.routes.some((route) => route.slot === 'msg'), false)
+check('single route: every official entry lands on the chat route, sorted by id', () => {
+  const result = plan([chatEntry('zeta'), msgEntry('alpha'), respEntry('mid'), googleEntry('beta')])
+  const managed = result.routes.filter((route) => route.slot === 'chat')
+  assert.equal(managed.length, 1)
+  assert.equal(managed[0].route, 'opencode-go')
+  assert.deepEqual(managed[0].models.map((model) => model.id), ['alpha', 'beta', 'mid', 'zeta'])
+  assert.equal(managed[0].skip, false)
+  assert.equal(managed[0].unset, false)
 })
 
-check('grouping: messages-only → opencode-go-msg, responses-only → opencode-go-resp', () => {
-  const result = plan([msgEntry('qwen4-max'), respEntry('grok-4.7')])
-  const msg = result.routes.find((route) => route.slot === 'msg')
-  const resp = result.routes.find((route) => route.slot === 'resp')
-  assert.equal(msg.route, 'opencode-go-msg')
-  assert.deepEqual(msg.models.map((model) => model.id), ['qwen4-max'])
-  assert.equal(resp.route, 'opencode-go-resp')
-  assert.deepEqual(resp.models.map((model) => model.id), ['grok-4.7'])
+check('single route: protocol mix no longer splits into per-protocol routes', () => {
+  const result = plan([msgEntry('qwen4-max'), respEntry('grok-4.7'), googleEntry('gemini-x')])
+  assert.deepEqual(result.routes.filter((route) => route.slot !== 'chat').map((route) => route.route), [])
+  assert.deepEqual(result.routes[0].models.map((model) => model.id), ['gemini-x', 'grok-4.7', 'qwen4-max'])
 })
 
-check('grouping: google slot is conditional and default-off', () => {
-  const withoutGoogle = plan([chatEntry('hy4')])
-  assert.equal(withoutGoogle.routes.some((route) => route.slot === 'google'), false)
-
-  const withGoogle = plan([chatEntry('hy4'), googleEntry('gemini-x')])
-  const google = withGoogle.routes.find((route) => route.slot === 'google')
-  assert.equal(google.route, 'opencode-go-google')
-  assert.deepEqual(google.models.map((model) => model.id), ['gemini-x'])
-  assert.equal(google.fields.api, 'google-generative-ai')
-  assert.equal(google.fields.baseURL, GOOGLE_BASE)
-})
-
-check('grouping: unknown protocol is fail-closed and reported', () => {
+check('single route: unknown protocol no longer fails closed — the model is written', () => {
   const result = plan([chatEntry('hy4'), record('mystery', ['telepathy'])])
-  assert.deepEqual(codes(result), ['unknown-protocol', 'added'])
-  assert.equal(result.routes.every((route) => !route.models.some((model) => model.id === 'mystery')), true)
+  assert.equal(result.routes[0].models.some((model) => model.id === 'mystery'), true)
+  assert.equal(codes(result).includes('unknown-protocol'), false)
+  assert.equal(codes(result).includes('unsupported-protocol'), false)
 })
 
-check('grouping: unsupported multi-protocol without recommendation is reported', () => {
-  const result = plan([record('mixed', ['messages', 'responses'])])
-  assert.deepEqual(codes(result), ['unsupported-protocol'])
-  assert.deepEqual(result.routes, [])
+check('route fields: only displayName + apiKeyEnv, never api/baseURL', () => {
+  const fields = planGoRouteFields([chatEntry('hy4')])
+  assert.deepEqual(Object.keys(fields).sort(), ['apiKeyEnv', 'displayName'])
+  assert.equal(fields.displayName, GO_DISPLAY_NAME)
+  assert.equal(fields.displayName, 'OpenCode Go')
+  assert.equal(fields.apiKeyEnv, 'OPENCODE_GO_API_KEY')
+  assert.equal('api' in fields, false)
+  assert.equal('baseURL' in fields, false)
 })
 
-// ---------------------------------------------------------------------------
-// Route fields (§2.1 / §6.2.2 / report 19)
-// ---------------------------------------------------------------------------
-
-check('route fields: chat/msg/resp api, baseURL and displayName match report 19', () => {
-  const result = plan([chatEntry('hy4'), msgEntry('qwen4-max'), respEntry('grok-4.7')])
-  const chat = result.routes.find((route) => route.slot === 'chat')
-  const msg = result.routes.find((route) => route.slot === 'msg')
-  const resp = result.routes.find((route) => route.slot === 'resp')
-  assert.deepEqual(
-    [chat.fields.api, chat.fields.baseURL, chat.fields.displayName],
-    ['openai-completions', CHAT_BASE, 'OpenCode Go'],
-  )
-  assert.deepEqual(
-    [msg.fields.api, msg.fields.baseURL, msg.fields.displayName],
-    ['anthropic-messages', 'https://opencode.ai/inference/go/anthropic', 'OpenCode Go · msg'],
-  )
-  assert.deepEqual(
-    [resp.fields.api, resp.fields.baseURL, resp.fields.displayName],
-    ['openai-responses', RESP_BASE, 'OpenCode Go · resp'],
-  )
-  for (const route of result.routes) {
-    assert.equal(route.fields.apiKeyEnv, 'OPENCODE_GO_API_KEY')
-  }
+check('route fields: configured ref overrides apiKeyEnv', () => {
+  const fields = planGoRouteFields([chatEntry('hy4')], 'CUSTOM_GO_KEY')
+  assert.equal(fields.apiKeyEnv, 'CUSTOM_GO_KEY')
 })
 
-check('route fields: msg baseURL normalization strips exactly the trailing /v1', () => {
-  assert.equal(normalizeGoBaseUrl(MSG_BASE_OFFICIAL, 'msg'), 'https://opencode.ai/inference/go/anthropic')
-  assert.equal(normalizeGoBaseUrl('https://opencode.ai/inference/go/anthropic', 'msg'), 'https://opencode.ai/inference/go/anthropic')
-  assert.equal(normalizeGoBaseUrl(CHAT_BASE, 'chat'), CHAT_BASE)
-})
-
-check('route fields: configured ref overrides apiKeyEnv on every route', () => {
-  const result = plan([chatEntry('hy4')], { ref: 'CUSTOM_GO_KEY' })
-  assert.equal(result.routes[0].fields.apiKeyEnv, 'CUSTOM_GO_KEY')
-})
-
-check('route fields: fallback baseURL is used when payload has none', () => {
-  const fields = planGoRouteFields('msg', [])
-  assert.equal(fields.baseURL, GO_BASE_URL_BY_SLOT.msg)
+check('GO_LEGACY_ROUTE_FIELDS names the fields the writer must strip', () => {
+  assert.deepEqual([...GO_LEGACY_ROUTE_FIELDS], ['api', 'baseURL'])
 })
 
 // ---------------------------------------------------------------------------
-// Conflicts and keep-the-name (§9.2 / §9.3)
+// Legacy-fields strip on the managed route
 // ---------------------------------------------------------------------------
 
-check('conflict: incompatible existing route is skipped, not renamed or overwritten', () => {
-  const result = plan([chatEntry('hy4'), msgEntry('qwen4-max')], {
+check('legacy-fields-strip: managed route carrying 0.11.x api/baseURL gets an info line', () => {
+  const result = plan([chatEntry('hy4')], {
     currentRoutes: {
-      'opencode-go': routeState([profile('old')], { api: 'anthropic-messages' }),
+      'opencode-go': routeState([profile('hy4')], { api: 'openai-completions', baseURL: CHAT_BASE }),
+    },
+  })
+  assert.equal(codes(result).includes('legacy-fields-strip'), true)
+  const entry = result.report.find((item) => item.code === 'legacy-fields-strip')
+  assert.equal(entry.route, 'opencode-go')
+  assert.equal(entry.level, 'info')
+  assert.equal(result.conflicts.length, 0)
+  assert.equal(result.routes[0].skip, false)
+})
+
+check('legacy api/baseURL on the managed route is NOT a conflict (only apiKeyEnv is)', () => {
+  const result = plan([chatEntry('hy4')], {
+    currentRoutes: {
+      'opencode-go': routeState([profile('hy4')], { api: 'anthropic-messages', baseURL: MSG_BASE_OFFICIAL }),
+    },
+  })
+  assert.equal(result.conflicts.length, 0)
+  assert.equal(result.routes[0].route, 'opencode-go')
+})
+
+check('conflict: a different apiKeyEnv on the managed route is skipped, not overwritten', () => {
+  const result = plan([chatEntry('hy4')], {
+    currentRoutes: {
+      'opencode-go': routeState([profile('old')], { apiKeyEnv: 'USER_KEY' }),
     },
   })
   assert.equal(result.conflicts.length, 1)
   assert.deepEqual(
-    [result.conflicts[0].route, result.conflicts[0].field, result.conflicts[0].actual],
-    ['opencode-go', 'api', 'anthropic-messages'],
+    [result.conflicts[0].route, result.conflicts[0].field, result.conflicts[0].actual, result.conflicts[0].expected],
+    ['opencode-go', 'apiKeyEnv', 'USER_KEY', 'OPENCODE_GO_API_KEY'],
   )
   assert.equal(result.routes.some((route) => route.route === 'opencode-go'), false)
-  assert.equal(result.routes.some((route) => route.route === 'opencode-go-msg'), true)
   assert.equal(codes(result).includes('route-conflict'), true)
 })
 
@@ -232,23 +212,24 @@ check('conflict: a route that only lacks fields is compatible (no conflict)', ()
   assert.equal(result.routes[0].route, 'opencode-go')
 })
 
-check('keep-the-name: default route ids are used without rename', () => {
-  const result = plan([chatEntry('a'), msgEntry('b'), respEntry('c')])
-  assert.deepEqual(result.routes.map((route) => route.route), ['opencode-go', 'opencode-go-msg', 'opencode-go-resp'])
+check('keep-the-name: the managed route id comes from the chat slot config', () => {
+  const result = plan([chatEntry('hy4')], { routes: { chat: 'my-go-route' } })
+  assert.equal(result.routes[0].route, 'my-go-route')
 })
 
 // ---------------------------------------------------------------------------
-// Empty routes (§9.4)
+// Legacy route cleanup (msg/resp/google = superseded targets)
 // ---------------------------------------------------------------------------
 
-check('empty route: fully managed empty slot → unset, never models: []', () => {
+check('legacy cleanup: fully plugin-managed legacy route → unset + ledger key dropped', () => {
   const current = [profile('qwen4-max')]
-  const fields = planGoRouteFields('msg', [])
   const result = plan([chatEntry('hy4')], {
-    currentRoutes: { 'opencode-go-msg': routeState(current) },
+    currentRoutes: {
+      'opencode-go-msg': routeState(current),
+    },
     ownership: {
       [goOwnershipKey('opencode-go-msg', 'keyfp')]: {
-        routeFields: fields,
+        routeFields: { displayName: 'OpenCode Go · msg', apiKeyEnv: 'OPENCODE_GO_API_KEY' },
         managed: { 'qwen4-max': { hash: profileHash(current[0]) } },
       },
     },
@@ -257,10 +238,29 @@ check('empty route: fully managed empty slot → unset, never models: []', () =>
   assert.equal(msg.unset, true)
   assert.equal(msg.skip, false)
   assert.deepEqual(result.unsetRoutes, ['opencode-go-msg'])
+  assert.equal(codes(result).includes('unset-legacy-route'), true)
+  assert.equal(goOwnershipKey('opencode-go-msg', 'keyfp') in result.nextOwnership, false)
   assert.equal(result.routes.every((route) => !(route.skip === false && !route.unset && route.models.length === 0)), true)
 })
 
-check('empty route: user content → keep, report, no empty write', () => {
+check('legacy cleanup: a legacy route emptied earlier but still ledger-owned → unset', () => {
+  const result = plan([chatEntry('hy4')], {
+    currentRoutes: {
+      'opencode-go-resp': routeState([]),
+    },
+    ownership: {
+      [goOwnershipKey('opencode-go-resp', 'keyfp')]: {
+        routeFields: { apiKeyEnv: 'OPENCODE_GO_API_KEY' },
+        managed: {},
+      },
+    },
+  })
+  const resp = result.routes.find((route) => route.slot === 'resp')
+  assert.equal(resp.unset, true)
+  assert.deepEqual(result.unsetRoutes, ['opencode-go-resp'])
+})
+
+check('legacy cleanup: user content → keep as-is + warn, no write', () => {
   const result = plan([chatEntry('hy4')], {
     currentRoutes: { 'opencode-go-msg': routeState([profile('user-model')]) },
   })
@@ -268,16 +268,61 @@ check('empty route: user content → keep, report, no empty write', () => {
   assert.equal(msg.unset, false)
   assert.equal(msg.skip, true)
   assert.deepEqual(msg.models, [profile('user-model')])
-  assert.equal(codes(result).includes('route-empty-has-user-content'), true)
+  assert.equal(codes(result).includes('legacy-route-kept'), true)
+  assert.equal(result.unsetRoutes.includes('opencode-go-msg'), false)
+})
+
+check('legacy cleanup: partially managed (user-edited hash) → kept, not unset', () => {
+  const current = [profile('qwen4-max')]
+  const result = plan([chatEntry('hy4')], {
+    currentRoutes: { 'opencode-go-msg': routeState(current) },
+    ownership: {
+      [goOwnershipKey('opencode-go-msg', 'keyfp')]: {
+        routeFields: { apiKeyEnv: 'OPENCODE_GO_API_KEY' },
+        managed: { 'qwen4-max': { hash: 'stale-hash' } },
+      },
+    },
+  })
+  const msg = result.routes.find((route) => route.slot === 'msg')
+  assert.equal(msg.unset, false)
+  assert.equal(msg.skip, true)
+  assert.equal(codes(result).includes('legacy-route-kept'), true)
+})
+
+check('legacy cleanup: never-created legacy routes are not planned at all', () => {
+  const result = plan([chatEntry('hy4')])
+  assert.equal(result.routes.some((route) => route.slot === 'msg' || route.slot === 'resp' || route.slot === 'google'), false)
+  const withMsg = plan([chatEntry('hy4')], { currentRoutes: { 'opencode-go-google': routeState([]) } })
+  const google = withMsg.routes.find((route) => route.slot === 'google')
+  assert.equal(google.slot, 'google')
+  assert.equal(google.skip, true)
+  assert.equal(google.unset, false)
+})
+
+check('legacy cleanup: skipped entirely on an anomalous empty payload', () => {
+  const result = plan([], {
+    currentRoutes: { 'opencode-go': routeState([profile('keep')]), 'opencode-go-msg': routeState([profile('qwen4-max')]) },
+    ownership: {
+      [goOwnershipKey('opencode-go-msg', 'keyfp')]: {
+        routeFields: { apiKeyEnv: 'OPENCODE_GO_API_KEY' },
+        managed: {},
+      },
+    },
+  })
+  assert.equal(result.routes.length, 1)
+  assert.equal(result.routes[0].slot, 'chat')
+  assert.equal(result.routes[0].skip, true)
+  assert.equal(codes(result).length, 1)
+  assert.equal(codes(result)[0], 'upstream-empty')
+  assert.equal(result.unsetRoutes.length, 0)
 })
 
 check('empty route: empty main route after 200 keeps last-good', () => {
-  const result = plan([msgEntry('qwen4-max')], {
+  const result = plan([], {
     currentRoutes: { 'opencode-go': routeState([profile('deepseek-v4.1-flash'), profile('hy4')]) },
   })
-  const chat = result.routes.find((route) => route.slot === 'chat')
-  assert.equal(chat.skip, true)
-  assert.equal(chat.unset, false)
+  assert.equal(result.routes[0].skip, true)
+  assert.equal(result.routes[0].unset, false)
   assert.equal(codes(result).includes('upstream-empty'), true)
 })
 
@@ -338,6 +383,12 @@ check('deletion gates all pass → removed from merged array and ledger', () => 
   assert.equal(codes(result).includes('deletion-candidate'), true)
   const next = result.nextOwnership[goOwnershipKey('opencode-go', 'keyfp')]
   assert.deepEqual(Object.keys(next.managed), ['keep-a'])
+})
+
+check('owned routeFields refresh carries the new field shape', () => {
+  const { result } = deletionScenario()
+  const next = result.nextOwnership[goOwnershipKey('opencode-go', 'keyfp')]
+  assert.deepEqual(Object.keys(next.routeFields ?? {}).sort(), ['apiKeyEnv', 'displayName'])
 })
 
 // ---------------------------------------------------------------------------

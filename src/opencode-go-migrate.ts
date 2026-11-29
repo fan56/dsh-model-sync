@@ -21,7 +21,6 @@
 import { createHash } from 'node:crypto'
 import {
   GO_SLOT_ROUTES,
-  groupGoModelsByProtocol,
   type GoRouteSlot,
 } from './opencode-go-grouping.ts'
 import {
@@ -29,6 +28,7 @@ import {
   mapGoModelToProfile,
   planGoRouteFields,
   profileHash,
+  GO_LEGACY_ROUTE_FIELDS,
   type GoManagedModel,
   type GoOwnershipEntry,
   type GoPlannedRouteFields,
@@ -53,7 +53,11 @@ import type { GoOwnershipStore } from './opencode-go-writer.ts'
 import type { GoJournalStore } from './opencode-go-journal.ts'
 import type { Logger, SettingsDescriptor, SettingsMutationOp, SettingsService } from './writer.ts'
 
-const OWNED_FIELDS = ['api', 'baseURL', 'displayName', 'apiKeyEnv'] as const
+// 0.12.0 catalog-reuse: the only route field migrate writes is `apiKeyEnv`.
+// `api`/`baseURL` are stripped (they make the host leave pi-ai's builtin
+// catalog provider — and its x-opencode-session wrapping — behind), and
+// `displayName` is never rewritten so a user rename survives the migration.
+const OWNED_FIELDS = ['apiKeyEnv'] as const
 const PLAN_VERSION = 1
 
 // ---------------------------------------------------------------------------
@@ -65,10 +69,8 @@ export type MigrationAction = 'create' | 'update' | 'keep' | 'unset'
 
 /** Classification of one id that exists in the current route (design §14.2). */
 export type MigrationIdKind =
-  | 'desired-chat'
-  | 'desired-msg'
-  | 'desired-resp'
-  | 'desired-google'
+  /** Official desired id — always targets the single managed route (0.12.0). */
+  | 'desired'
   | 'legacy-other-protocol'
   | 'unknown-retired'
   | 'user-extra'
@@ -327,6 +329,17 @@ export function verifyConsent(
 // Pure plan builder (V16: zero writes / zero external calls)
 // ---------------------------------------------------------------------------
 
+/** Raw models array of one section from a readGoProviderSections result. */
+function routeModels(
+  sections: Record<string, unknown> | undefined,
+  route: string,
+): SettingsModelProfile[] {
+  const section = sections?.[route]
+  return isRecord(section) && Array.isArray(section.models)
+    ? section.models as SettingsModelProfile[]
+    : []
+}
+
 /** Per-route state, refined from the full-set state (§14.1). */
 function detectRouteStates(
   sections: Record<string, unknown> | undefined,
@@ -401,25 +414,20 @@ export function buildMigrationPlan(input: BuildPlanInput): MigrationPlan {
   const adopt = input.adopt === true && !adoptDisabled
   const rewriteRefs = input.rewriteRefs ?? 'none'
 
-  const grouping = groupGoModelsByProtocol(input.entries)
-  const entryById = new Map(input.entries.map((entry) => [entry.id, entry]))
+  // 0.12.0 desired collapse: EVERY official entry targets the single managed
+  // route (routes.chat). The three legacy protocol routes act only as move
+  // sources (adopt) / keep sources (conservative) for ids still sitting there.
+  const targetRoute = routes.chat
+  const targetSlot: GoRouteSlot = 'chat'
+  const fields = planGoRouteFields(input.entries, input.ref)
+  const desired = input.entries
+    .map(mapGoModelToProfile)
+    .sort((a, b) => a.id.localeCompare(b.id))
+  const desiredIds = new Set(desired.map((profile) => profile.id))
 
-  const desiredBySlot = new Map<GoRouteSlot, SettingsModelProfile[]>()
-  for (const slot of ['chat', 'msg', 'resp', 'google'] as const) {
-    desiredBySlot.set(slot, grouping.slots[slot]
-      .map((id) => entryById.get(id))
-      .filter((entry): entry is GoModelRecord => entry !== undefined)
-      .map(mapGoModelToProfile)
-      .sort((a, b) => a.id.localeCompare(b.id)))
-  }
-  const desiredIds = new Set([...desiredBySlot.values()].flat().map((profile) => profile.id))
-
-  // The two ids that move out of chat into dedicated protocol routes (§14.4).
-  const targets = grouping.slots.msg.concat(grouping.slots.resp)
-  const references = input.references ?? defaultReferences(targets, rewriteRefs)
-
-  // Routes actually in scope for this plan (a conditional, empty google slot
-  // with no pre-existing section is skipped — §9.4).
+  // Routes actually in scope for this plan: the managed route always; a legacy
+  // slot route only when its section exists (a never-created route has nothing
+  // to migrate).
   const scopedRoutes: {
     slot: GoRouteSlot
     route: string
@@ -427,27 +435,29 @@ export function buildMigrationPlan(input: BuildPlanInput): MigrationPlan {
     fields: GoPlannedRouteFields
     desired: SettingsModelProfile[]
     currentModels: SettingsModelProfile[]
-  }[] = []
-  for (const slot of ['chat', 'msg', 'resp', 'google'] as const) {
-    if (slot === 'google' && desiredBySlot.get(slot)!.length === 0 && sections?.[routes[slot]] === undefined) continue
+  }[] = [{
+    slot: targetSlot,
+    route: targetRoute,
+    state: stateByRoute[targetRoute] ?? 'absent',
+    fields,
+    desired,
+    currentModels: routeModels(sections, targetRoute),
+  }]
+  for (const slot of ['msg', 'resp', 'google'] as const) {
     const route = routes[slot]
-    const section = sections?.[route]
-    const routeState = stateByRoute[route] ?? 'absent'
-    const fields = planGoRouteFields(slot, input.entries.filter((entry) => grouping.slots[slot].includes(entry.id)), input.ref)
-    const desired = desiredBySlot.get(slot) ?? []
-    const currentModels: SettingsModelProfile[] = isRecord(section) && Array.isArray(section.models)
-      ? section.models as SettingsModelProfile[]
-      : []
-    scopedRoutes.push({ slot, route, state: routeState, fields, desired, currentModels })
+    if (sections?.[route] === undefined) continue
+    scopedRoutes.push({
+      slot,
+      route,
+      state: stateByRoute[route] ?? 'absent',
+      fields,
+      desired: [],
+      currentModels: routeModels(sections, route),
+    })
   }
 
-  // desired id → its official target route + exact profile.
-  const desiredTarget = new Map<string, { slot: GoRouteSlot; route: string; profile: SettingsModelProfile }>()
-  for (const scope of scopedRoutes) {
-    for (const profile of scope.desired) {
-      desiredTarget.set(profile.id, { slot: scope.slot, route: scope.route, profile })
-    }
-  }
+  // desired id → its official target (always the single managed route).
+  const desiredTarget = new Map(desired.map((profile) => [profile.id, { slot: targetSlot, route: targetRoute, profile }]))
 
   // Every id currently in settings, with all the routes it occupies.
   const currentLocations = new Map<string, { route: string; profile: SettingsModelProfile }[]>()
@@ -459,6 +469,13 @@ export function buildMigrationPlan(input: BuildPlanInput): MigrationPlan {
     }
   }
 
+  // Ids whose references change under this plan: desired ids still sitting on
+  // a legacy protocol route (they end up on the managed route after apply).
+  const targets = desired
+    .filter((profile) => (currentLocations.get(profile.id) ?? []).some((loc) => loc.route !== targetRoute))
+    .map((profile) => profile.id)
+  const references = input.references ?? defaultReferences(targets, rewriteRefs)
+
   const pinnedIds = new Set(input.pinnedModels ?? [])
   // `undefined` is materially different from an empty list: empty means the
   // catalog was fetched and truly has no such id (→ user-extra); undefined means
@@ -468,8 +485,7 @@ export function buildMigrationPlan(input: BuildPlanInput): MigrationPlan {
   const pruneUserExtra = input.pruneUserExtra === true
 
   const kindOf = (id: string): MigrationIdKind => {
-    const target = desiredTarget.get(id)
-    if (target !== undefined) return `desired-${target.slot}` as MigrationIdKind
+    if (desiredTarget.has(id)) return 'desired'
     // Fail-closed (§14.2): no public catalog → never guess "user-written".
     if (!publicCatalogAvailable) return 'unclassified'
     // Ids in the official public catalog but not in the current key's authorized
@@ -590,7 +606,7 @@ export function buildMigrationPlan(input: BuildPlanInput): MigrationPlan {
       reason: action.reason,
     }))
 
-  const plannedRoutes: MigrationPlannedRoute[] = scopedRoutes.map((scope) => {
+  const plannedRoutesDraft: MigrationPlannedRoute[] = scopedRoutes.map((scope) => {
     const seen = new Set<string>()
     const existing: MigrationIdClass[] = []
     for (const profile of scope.currentModels) {
@@ -614,17 +630,35 @@ export function buildMigrationPlan(input: BuildPlanInput): MigrationPlan {
     return { slot: scope.slot, route: scope.route, state: scope.state, action, fields: scope.fields, desired: scope.desired, existing }
   })
 
+  // ONE plan-time simulation — the SAME function apply executes — decides both
+  // the informed-consent id set and which legacy routes end up emptied. A
+  // legacy protocol route whose post-apply models map is empty carries no
+  // user content anymore: apply will whole-section unset it (never a
+  // `models: []` write) and delete its ledger key.
+  const simulation = buildRouteWriteStates({ routes: plannedRoutesDraft, idActions }, input.descriptor)
+  const managedByRoute: Record<string, string[]> = {}
+  for (const [route, state] of simulation.byRoute) {
+    managedByRoute[route] = Object.keys(state.managed).sort((a, b) => a.localeCompare(b))
+  }
+  const plannedRoutes = plannedRoutesDraft.map((planned) => {
+    if (planned.slot === 'chat' || planned.state === 'absent') return planned
+    const postModels = simulation.byRoute.get(planned.route)?.models
+    if (postModels !== undefined && postModels.size === 0) {
+      return { ...planned, action: 'unset' as MigrationAction }
+    }
+    return planned
+  })
+
   const pinnedSuggestions = new Set<string>()
-  const reversibleTargets = targets.filter((id) => !grouping.slots.chat.includes(id))
-  for (const id of reversibleTargets) pinnedSuggestions.add(id)
+  // Reversible targets: desired ids still sitting on a legacy protocol route.
+  for (const id of targets) pinnedSuggestions.add(id)
   for (const id of pinnedIds) pinnedSuggestions.add(id)
 
   // B6 informed-consent text — part of the hashed body: any edit to this notice
   // changes planHash and invalidates the old confirmCode/ack. The id list comes
-  // from `managedIdsAfterApply`, the SAME simulation apply uses for the ledger,
-  // so a user-modified `update` row or a move onto a different-valued target is
-  // never advertised as managed.
-  const managedByRoute = managedIdsAfterApply({ routes: plannedRoutes, idActions }, input.descriptor)
+  // from the single `buildRouteWriteStates` simulation above — the SAME engine
+  // apply uses for the ledger — so a user-modified `update` row or a move onto
+  // a different-valued target is never advertised as managed.
   // N2: no row may claim management on paper if the simulation shows apply
   // will not actually write/adopt that id. Normalise the per-id `managed`
   // flags to the simulated set so even the printed `[managed]` marker cannot
@@ -673,10 +707,7 @@ export function buildMigrationPlan(input: BuildPlanInput): MigrationPlan {
 
 function describeId(kind: MigrationIdKind, adopt: boolean): string {
   switch (kind) {
-    case 'desired-chat': return 'official chat-completions target'
-    case 'desired-msg': return 'official messages target (dedicated -msg route)'
-    case 'desired-resp': return 'official responses target (dedicated -resp route)'
-    case 'desired-google': return 'official google target'
+    case 'desired': return 'official desired id (single managed route)'
     case 'legacy-other-protocol': return adopt ? 'legacy id on the wrong protocol route' : 'legacy id kept in conservative mode'
     case 'unknown-retired': return adopt ? 'unknown/retired id, delete only if confirmed in plan' : 'unknown/retired id kept as user-owned'
     case 'user-extra': return 'user-written id, never auto-deleted'
@@ -731,7 +762,7 @@ export function formatMigrationPlan(plan: MigrationPlan): string {
   for (const route of plan.routes) {
     const fields = route.fields
     lines.push(`  ${route.route} [${route.slot}/${route.state}] ${route.action.toUpperCase()}`)
-    lines.push(`    api=${fields.api} baseURL=${fields.baseURL} displayName=${fields.displayName} apiKeyEnv=${fields.apiKeyEnv}`)
+    lines.push(`    displayName=${fields.displayName} apiKeyEnv=${fields.apiKeyEnv}${route.action === 'unset' ? ' (whole-route unset; fields not written)' : ''}`)
     lines.push(`    desired (${route.desired.length}): ${route.desired.map((profile) => profile.id).join(', ') || '(none)'}`)
     if (route.existing.length > 0) {
       lines.push(`    existing: ${route.existing.map((entry) => `${entry.id}=${entry.kind}/${entry.action}`).join(', ')}`)
@@ -906,6 +937,14 @@ function routeOps(
   for (const field of OWNED_FIELDS) {
     if (data?.[field] !== fields[field]) {
       ops.push({ op: 'set', path: ['providers', route, field], value: fields[field] })
+    }
+  }
+  // Catalog-reuse: strip legacy `api`/`baseURL` so the host reuses pi-ai's
+  // builtin catalog provider for this route.
+  for (const field of GO_LEGACY_ROUTE_FIELDS) {
+    const value = data?.[field]
+    if (value !== undefined && value !== '') {
+      ops.push({ op: 'unset', path: ['providers', route, field] })
     }
   }
   const sorted = [...models].sort((a, b) => a.id.localeCompare(b.id))
@@ -1214,6 +1253,37 @@ export async function applyMigration(
         continue
       }
       const current = rawModels(desc, planned.route)
+      // Emptied legacy protocol route (plan action `unset`): whole-section
+      // unset + ledger key delete. Never a `models: []` write (§9.4), and no
+      // ledger entry survives it (no managedByRoute entry → appliedManagedIds
+      // mirrors only routes that still have a ledger, N3).
+      if (planned.action === 'unset') {
+        const section = rawRoute(desc, planned.route)
+        if (section !== undefined) {
+          try {
+            await mutateWithRetry(deps, [{ op: 'unset', path: ['providers', planned.route] }])
+            writtenRoutes.push(planned.route)
+          } catch (err) {
+            failure = `${planned.route}: settings mutate failed (${errorText(err)})`
+            routesResult.push({ route: planned.route, status: 'failed', reason: errorText(err) })
+            break
+          }
+        }
+        const legacyKey = goOwnershipKey(planned.route, deps.keyFingerprint)
+        try {
+          await deps.ownershipStore.delete(legacyKey)
+        } catch (err) {
+          failure = `${planned.route}: ledger delete failed (${errorText(err)})`
+          routesResult.push({ route: planned.route, status: 'failed', reason: errorText(err) })
+          break
+        }
+        routesResult.push({
+          route: planned.route,
+          status: section !== undefined ? 'wrote' : 'skipped',
+          ...(section !== undefined ? {} : { reason: 'legacy route superseded; section already absent (no settings write)' }),
+        })
+        continue
+      }
       // Write only ops that actually change fields/models. keep/update/delete-no
       // rows leave the section byte-identical, so no mutate happens for them.
       const ops = routeOps(desc, planned.route, planned.fields, [...state.models.values()])

@@ -257,8 +257,8 @@ await checkAsync('V23: after a go round, own-write echo + pi.dev auto round neve
   assert.match(report, /skipped-route-owner/, 'skip is reported, never silent')
   assert.match(report, /opencode-go: skipped/, 'the go route is named in the report')
   assert.ok(idsOf(h.settings, 'opencode-go').includes('custom-test-model'), 'user id not clobbered')
-  assert.deepEqual(idsOf(h.settings, 'opencode-go-msg'), ['qwen4-max'])
-  assert.deepEqual(idsOf(h.settings, 'opencode-go-resp'), ['grok-4.7'])
+  assert.deepEqual(idsOf(h.settings, 'opencode-go-msg'), [], 'legacy protocol routes are no longer written')
+  assert.deepEqual(idsOf(h.settings, 'opencode-go-resp'), [])
   h.dispose()
 })
 
@@ -353,7 +353,7 @@ await checkAsync('V24 dispose regression: pending go timer after dispose never w
 // ---------------------------------------------------------------------------
 
 const GO_KEY = 'OPENCODE_GO_API_KEY'
-const CHAT_FIELDS = planGoRouteFields('chat', [{
+const CHAT_FIELDS = planGoRouteFields([{
   baseUrls: { 'chat-completions': 'https://opencode.ai/inference/go/openai/v1' },
 }], GO_KEY)
 const GO_ROUTES = ['opencode-go', 'opencode-go-msg', 'opencode-go-resp', 'opencode-go-google']
