@@ -519,7 +519,7 @@ await checkAsync('official sync e2e: migrate go -> sync go -> bare skip -> rollb
     })
 
     // 1. Unsupported provider
-    const unsup = await invoke('zai-coding-cn')
+    const unsup = await invoke('minimax-cn')
     assert.equal(unsup.kind, 'error')
     assert.match(unsup.text, /not supported/i)
 

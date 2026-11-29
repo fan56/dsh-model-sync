@@ -12,7 +12,9 @@
 
 import type { SettingsModelProfile } from './translate.ts'
 import type { GoAuthStatus, GoFailureKind, GoFetchLike } from './opencode-go-source.ts'
+import type { ModelHintsByProtocol } from './pi-ai-host.ts'
 import { opencodeGoAdapter } from './opencode-go-adapter.ts'
+import { zaiAdapter, zaiCodingCnAdapter } from './zai-adapter.ts'
 
 export type SessionHeaderMode = 'auto' | 'static' | 'none'
 
@@ -67,12 +69,15 @@ export interface OfficialFetchOptions {
   detectHostSessionHeader?: () => boolean
   /** Test seam: override pi-ai compat hints lookup. */
   loadPiAiCompatHints?: () => CompatHintsByProtocol
+  /** Test seam: override pi-ai model hints lookup (metadata + compat). */
+  loadPiAiModelHints?: (dataFiles: readonly string[]) => ModelHintsByProtocol
 }
 
 export interface UpstreamProviderAdapter {
   readonly id: string
   readonly aliases: readonly string[]
   readonly builtinProviderId: string
+  readonly siblingAdapterIds?: readonly string[]
   readonly displayName: string
   readonly defaultIntervalMinutes: number
   readonly defaultModelsUrl: string
@@ -86,6 +91,8 @@ export interface UpstreamProviderAdapter {
 
 export const OFFICIAL_ADAPTERS: readonly UpstreamProviderAdapter[] = [
   opencodeGoAdapter,
+  zaiCodingCnAdapter,
+  zaiAdapter,
 ]
 
 export function listOfficialAdapters(): readonly UpstreamProviderAdapter[] {

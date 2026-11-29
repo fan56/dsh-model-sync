@@ -26,15 +26,19 @@ const baseConfig = {
   },
 }
 
-test('adapter registry resolves go / opencode-go and formats explicit unsupported error', () => {
-  assert.equal(listOfficialAdapters().length, 1)
+test('adapter registry resolves opencode-go and zai variants and formats explicit unsupported error', () => {
+  assert.equal(listOfficialAdapters().length, 3)
   assert.equal(resolveOfficialAdapter('go')?.id, 'opencode-go')
   assert.equal(resolveOfficialAdapter('  OpenCode-Go ')?.id, 'opencode-go')
-  assert.equal(resolveOfficialAdapter('zai-coding-cn'), undefined)
-  const msg = formatUnsupportedProviderError('zai-coding-cn')
-  assert.match(msg, /zai-coding-cn/)
+  assert.equal(resolveOfficialAdapter('zai-cn')?.id, 'zai-coding-cn')
+  assert.equal(resolveOfficialAdapter('zai-coding-cn')?.id, 'zai-coding-cn')
+  assert.equal(resolveOfficialAdapter('zai')?.id, 'zai')
+  assert.equal(resolveOfficialAdapter('minimax-cn'), undefined)
+  const msg = formatUnsupportedProviderError('minimax-cn')
+  assert.match(msg, /minimax-cn/)
   assert.match(msg, /not supported/i)
   assert.match(msg, /opencode-go/)
+  assert.match(msg, /zai-coding-cn/)
 })
 
 test('normalizeSlotBaseUrl strips trailing /v1 for anthropic-messages only', () => {

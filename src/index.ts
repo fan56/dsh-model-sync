@@ -1,6 +1,6 @@
 /**
  * dsh-model-sync — keep Builtin Providers synchronized with pi.dev and
- * detach supported Official Sync vendors (starting with OpenCode Go) into
+ * detach supported Official Sync vendors (OpenCode Go, Z.AI) into
  * per-protocol Managed Custom Providers backed by their official models API.
  *
  * @module dsh-model-sync
@@ -48,6 +48,12 @@ import {
   type SettingsUpdateSeam,
 } from './legacy-import.ts'
 import { OPENCODE_GO_DEFAULT_INTERVAL_MINUTES, OPENCODE_GO_MODELS_URL, type GoFetchLike } from './opencode-go-source.ts'
+import {
+  ZAI_CODING_CN_MODELS_URL,
+  ZAI_DEFAULT_INTERVAL_MINUTES,
+  ZAI_MODELS_URL,
+} from './zai-adapter.ts'
+import type { ModelHintsByProtocol } from './pi-ai-host.ts'
 import { resolveProfileKey } from './opencode-go-profile.ts'
 import {
   formatUnsupportedProviderError,
@@ -93,6 +99,7 @@ export const OFFICIAL_SCHEDULER_TIMERS_SERVICE = 'officialSchedulerTimers'
 export const OFFICIAL_SCHEDULER_RANDOM_SERVICE = 'officialSchedulerRandom'
 export const OFFICIAL_SESSION_HEADER_DETECT_SERVICE = 'officialSessionHeaderDetect'
 export const OFFICIAL_COMPAT_HINTS_SERVICE = 'officialCompatHints'
+export const OFFICIAL_MODEL_HINTS_SERVICE = 'officialModelHints'
 export const OFFICIAL_MIGRATION_PATHS_SERVICE = 'officialMigrationPaths'
 
 export interface OfficialMigrationPaths {
@@ -129,6 +136,20 @@ export const Config = z.object({
         msg: z.string().default('opencode-go-msg').volatile(),
         resp: z.string().default('opencode-go-resp').volatile(),
         google: z.string().default('opencode-go-google').volatile(),
+      }).default({}),
+    }).default({}),
+    'zai-coding-cn': z.object({
+      intervalMinutes: z.number().step(1).min(0).default(ZAI_DEFAULT_INTERVAL_MINUTES).volatile(),
+      modelsUrl: z.string().default(ZAI_CODING_CN_MODELS_URL).volatile(),
+      routes: z.object({
+        chat: z.string().default('zai-coding-cn-chat').volatile(),
+      }).default({}),
+    }).default({}),
+    zai: z.object({
+      intervalMinutes: z.number().step(1).min(0).default(ZAI_DEFAULT_INTERVAL_MINUTES).volatile(),
+      modelsUrl: z.string().default(ZAI_MODELS_URL).volatile(),
+      routes: z.object({
+        chat: z.string().default('zai-chat').volatile(),
       }).default({}),
     }).default({}),
   }).default({}),
@@ -556,6 +577,7 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
       fetchImpl: targetCtx.get(OFFICIAL_FETCH_SERVICE) as GoFetchLike | undefined,
       detectHostSessionHeader: targetCtx.get(OFFICIAL_SESSION_HEADER_DETECT_SERVICE) as (() => boolean) | undefined,
       loadPiAiCompatHints: targetCtx.get(OFFICIAL_COMPAT_HINTS_SERVICE) as (() => CompatHintsByProtocol) | undefined,
+      loadPiAiModelHints: targetCtx.get(OFFICIAL_MODEL_HINTS_SERVICE) as ((dataFiles: readonly string[]) => ModelHintsByProtocol) | undefined,
       resolveAsk: () => {
         try {
           return targetCtx.get('userQuestions') as AskServiceShape | undefined
@@ -597,6 +619,7 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
         fetchImpl: ctx.get(OFFICIAL_FETCH_SERVICE) as GoFetchLike | undefined,
         detectHostSessionHeader: ctx.get(OFFICIAL_SESSION_HEADER_DETECT_SERVICE) as (() => boolean) | undefined,
         loadPiAiCompatHints: ctx.get(OFFICIAL_COMPAT_HINTS_SERVICE) as (() => CompatHintsByProtocol) | undefined,
+        loadPiAiModelHints: ctx.get(OFFICIAL_MODEL_HINTS_SERVICE) as ((dataFiles: readonly string[]) => ModelHintsByProtocol) | undefined,
       }),
       onReport: (trigger, result) => {
         if (trigger === 'manual') return
@@ -707,9 +730,9 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
     cmdCtx.effect(() => {
       const definition: CommandDefinition = {
         name: 'model-sync',
-        description: 'Sync pi.dev Builtin Providers (bare), or sync/migrate/rollback/status official custom providers (e.g. /model-sync go, /model-sync migrate go, /model-sync rollback go)',
+        description: 'Sync pi.dev Builtin Providers (bare), or sync/migrate/rollback/status official custom providers (e.g. /model-sync go, /model-sync migrate zai-cn)',
         input: {
-          hint: 'go | migrate <provider> [--all-profiles] [--confirm] | rollback <provider> | status [provider]',
+          hint: 'go | zai-cn | zai | migrate <provider> [--all-profiles] [--confirm] | rollback <provider> | status [provider]',
         },
         handler: async (invocation) => {
           const tokens = invocation.rawInput.trim().split(/\s+/).filter((t) => t.length > 0)

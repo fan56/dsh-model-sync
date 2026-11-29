@@ -875,7 +875,7 @@ export function scanPatchReferences(text: string, providerPrefix: string): Patch
   const walk = (node: PatchNode, entryId: string, path: string): void => {
     switch (node.kind) {
       case 'scalar': {
-        if (typeof node.value === 'string' && node.value.startsWith(prefix)) {
+        if (typeof node.value === 'string' && (node.value === providerPrefix || node.value.startsWith(prefix))) {
           const key = `${entryId}\0${path}\0${node.value}`
           if (!seen.has(key)) {
             seen.add(key)

@@ -31,11 +31,11 @@ https://github.com/user-attachments/assets/c3f9c8b1-ea5e-470c-b8a8-60a81fc5c20a
 - **变更报告 / diff。** 每轮报告新增/移除的模型 id（`diffModelIds`）；`settings` 模式下还会对照当前原始 settings 报告新增/移除/变更的条目（`diffEntries`，`diff.ts`）。被丢弃（dropped）与降级（degraded）的条目连同原因一并报告。
 - **`modelSync` 服务。** 对外暴露 `modelSync` 服务（`syncNow()`），UI 调用它即可强制跑一轮刷新并读取报告。
 - **`/model-sync` 命令。** 插件自行通过共享的 dsh 命令注册表（`@deepseek-ai/dsh-commands`）注册 `/model-sync` 斜杠命令，所有交互式 UI 自动发现。裸 `/model-sync` 对 Builtin Provider 执行 `pi.dev` 同步（自动跳过已迁移到官方同步轨道的 provider）。子命令：
-  - `/model-sync <provider>`（如 `/model-sync go` 或 `/model-sync opencode-go`）：手动从厂商官方 models API 同步最新模型；未适配的 provider 显式返回「不支持」。
+  - `/model-sync <provider>`（如 `/model-sync go`、`/model-sync zai-cn`、`/model-sync zai`）：手动从厂商官方 models API 同步最新模型；未适配的 provider 显式返回「不支持」。
   - `/model-sync migrate <provider> [--all-profiles] [--confirm]`（兼容 `migrate-go`）：从已有 Builtin Provider 提取 Key，单次确认与备份后创建按协议拆分的独立 Managed Custom Provider、删除旧 Builtin Provider、自动改写 `agent-default-model`，并启用默认 60 分钟自动更新。
   - `/model-sync rollback <provider> [--confirm]`：还原旧 Builtin Provider 与 `agent-default-model`、删除新建 Custom Provider、停止定时同步。
   - `/model-sync status [provider]`（兼容 `/opencode-status`）：只读诊断状态与官方模型清单。
-- **官方独立托管同步（`officialSync.opencode-go`，首个支持）。** 迁移后彻底脱离 `pi-ai` 内置 `opencode-go` 目录，拆分为独立的 `opencode-go-chat` / `opencode-go-msg` / `opencode-go-resp` / `opencode-go-google`，100% 以官方 `/v1/models` 为真源（绝不因宿主内置目录滞后而丢模型）；默认每 60 分钟自动同步一次（可配，`0` = 仅手动）；`sessionHeader: 'auto'` 会探测当前运行宿主的 `pi-ai` 能力，仅在缺少原生 `getOpenCodeSessionHeaders` 的旧版宿主（如 Desktop `0.2.2-rc.5`）上自动补静态 `x-opencode-session` 头防止 400。
+- **官方独立托管同步（支持 `officialSync.opencode-go`、`officialSync.zai-coding-cn`、`officialSync.zai`）。** 迁移后彻底脱离 `pi-ai` 内置目录，建立独立的 Managed Custom Provider（OpenCode Go 拆为 `opencode-go-{chat,msg,resp,google}`；Z.AI 国内/国际分别建立 `zai-coding-cn-chat` / `zai-chat`），100% 以官方 `/models` 为真源（绝不因宿主内置目录滞后而丢模型），默认每 60 分钟自动同步一次（可配，`0` = 仅手动）。Z.AI 已知模型自动从宿主 `pi-ai` 补齐能力/视觉/思考档位元数据，全新官方模型以最小条目立即上线并继承路由级 `zai` 兼容参数。OpenCode Go 的 `sessionHeader: 'auto'` 会探测当前运行宿主的 `pi-ai` 能力，仅在缺少原生 `getOpenCodeSessionHeaders` 的旧版宿主上自动补静态 `x-opencode-session` 头防止 400。
 - **翻译规则。** pi.dev 条目被翻译成 settings 可写的模型 profile（`translate.ts`）：base-matching 与 base-less 分类、`reasoningEfforts` 推导（S2 gate）、`compat` 门控到 `openai-completions`（S5 gate）、`maxTokens` 处理，以及混合协议路由的丢弃逻辑。容量值另有卫生门：非正整数的 `contextWindow`，或不是「严格小于 contextWindow 的正整数」的 `maxTokens`（有的列表会把 context window 回声填进 maxTokens），一律跳过不写，并在报告中以降级警告说明。
 - **你的覆盖不会被吃掉。** `modelOverrides` 是你自己的按模型调整通道（think level、收窄 context window 等）。dsh 拒绝 models 列表与非空 modelOverrides 并存，因此同步会把覆盖字段折叠进写入的 models、在同一次写入中清掉该键，并把原值存进 `~/.dsh/models-store.json` 逐轮回放——只要路由仍被托管，覆盖就持续压过同步值。
 - **默认安全的开关：**
@@ -91,6 +91,12 @@ dsh plugin remove @aiwayds/dsh-model-sync
 | `officialSync.opencode-go.modelsUrl` | `https://opencode.ai/inference/go/v1/models` | OpenCode Go 官方 `/v1/models` 接口 |
 | `officialSync.opencode-go.sessionHeader` | `'auto'` | `'auto'`（仅在缺少原生注入的旧宿主上写静态 `x-opencode-session` 头）、`'static'` 或 `'none'` |
 | `officialSync.opencode-go.routes` | `opencode-go-{chat,msg,resp,google}` | 各协议槽位对应的 Custom Provider 名称 |
+| `officialSync.zai-coding-cn.intervalMinutes` | `60` | Z.AI 国内版迁移后自动同步间隔（分钟）；`0` = 仅手动 `/model-sync zai-cn` |
+| `officialSync.zai-coding-cn.modelsUrl` | `https://open.bigmodel.cn/api/coding/paas/v4/models` | 智谱 Coding Plan 官方 `/models` 接口 |
+| `officialSync.zai-coding-cn.routes.chat` | `zai-coding-cn-chat` | Z.AI 国内版 Custom Provider 名称 |
+| `officialSync.zai.intervalMinutes` | `60` | Z.AI 国际版迁移后自动同步间隔（分钟）；`0` = 仅手动 `/model-sync zai` |
+| `officialSync.zai.modelsUrl` | `https://api.z.ai/api/coding/paas/v4/models` | Z.AI 国际版官方 `/models` 接口 |
+| `officialSync.zai.routes.chat` | `zai-chat` | Z.AI 国际版 Custom Provider 名称 |
 
 示例：
 

@@ -18,12 +18,14 @@ import { diffEntries } from './diff.ts'
 import type { SettingsModelProfile } from './translate.ts'
 import type { Logger, SettingsDescriptor, SettingsMutationOp, SettingsService } from './writer.ts'
 import type { GoFailureKind, GoFetchLike } from './opencode-go-source.ts'
-import type {
-  CompatHintsByProtocol,
-  CustomProviderSpec,
-  OfficialAdapterConfig,
-  UpstreamProviderAdapter,
+import {
+  resolveOfficialAdapter,
+  type CompatHintsByProtocol,
+  type CustomProviderSpec,
+  type OfficialAdapterConfig,
+  type UpstreamProviderAdapter,
 } from './official-adapter.ts'
+import type { ModelHintsByProtocol } from './pi-ai-host.ts'
 import type { OfficialMigrationRecord, OfficialMigrationStore } from './official-store.ts'
 
 export interface CredentialsLike {
@@ -128,6 +130,7 @@ export interface OfficialSyncDeps {
   fetchImpl?: GoFetchLike
   detectHostSessionHeader?: () => boolean
   loadPiAiCompatHints?: () => CompatHintsByProtocol
+  loadPiAiModelHints?: (dataFiles: readonly string[]) => ModelHintsByProtocol
 }
 
 export interface OfficialSyncRoundResult {
@@ -223,6 +226,28 @@ function computeSyncOps(
   return { ops, lines, warnings, nextManagedRoutes }
 }
 
+function buildSiblingHint(
+  adapter: UpstreamProviderAdapter,
+  providers: Record<string, unknown> | undefined,
+  action: 'sync' | 'migrate',
+): string | undefined {
+  if (providers === undefined || adapter.siblingAdapterIds === undefined) return undefined
+  for (const siblingId of adapter.siblingAdapterIds) {
+    const sibling = resolveOfficialAdapter(siblingId)
+    if (sibling === undefined) continue
+    const siblingCustomRoutes = Object.values(sibling.defaultSlotRoutes)
+    const hasBuiltin = providers[sibling.builtinProviderId] !== undefined
+    const hasCustom = siblingCustomRoutes.some((r) => providers[r] !== undefined)
+    if (hasBuiltin || hasCustom) {
+      const siblingAlias = sibling.aliases[0] ?? sibling.id
+      return action === 'sync'
+        ? `Hint: found \`${sibling.id}\` in this profile — use \`/model-sync ${siblingAlias}\` or \`/model-sync migrate ${siblingAlias}\`.`
+        : `Found existing \`${sibling.id}\` in this profile — did you mean \`/model-sync migrate ${siblingAlias}\`?`
+    }
+  }
+  return undefined
+}
+
 export async function runOfficialSyncRound(deps: OfficialSyncDeps): Promise<OfficialSyncRoundResult> {
   const { adapter, config, settings, migrationStore, logger } = deps
   const alias = adapter.aliases[0] ?? adapter.id
@@ -238,11 +263,14 @@ export async function runOfficialSyncRound(deps: OfficialSyncDeps): Promise<Offi
 
   const record = await migrationStore.read()
   if (record === undefined) {
+    const providers = settings?.describe().find((d) => d.ns === 'llm-pi-ai')?.user?.providers as Record<string, unknown> | undefined
+    const siblingHint = buildSiblingHint(adapter, providers, 'sync')
+    const baseText = `${adapter.id}: not migrated yet — run \`/model-sync migrate ${alias}\` first (zero writes).`
     return {
       ok: false,
       changed: false,
       reason: 'not-migrated',
-      text: `${adapter.id}: not migrated yet — run \`/model-sync migrate ${alias}\` first (zero writes).`,
+      text: siblingHint !== undefined ? `${baseText} ${siblingHint}` : baseText,
     }
   }
 
@@ -269,6 +297,7 @@ export async function runOfficialSyncRound(deps: OfficialSyncDeps): Promise<Offi
     fetchImpl: deps.fetchImpl,
     detectHostSessionHeader: deps.detectHostSessionHeader,
     loadPiAiCompatHints: deps.loadPiAiCompatHints,
+    loadPiAiModelHints: deps.loadPiAiModelHints,
   })
 
   if (!fetched.ok || fetched.providers.length === 0) {
@@ -305,9 +334,11 @@ export async function runOfficialSyncRound(deps: OfficialSyncDeps): Promise<Offi
     const defaultModelDesc = descs.find((d) => d.ns === 'agent-default-model')
     const plan = computeSyncOps(llmDesc, defaultModelDesc, record, adapter, config, fetched.providers)
     const allWarnings = [...fetched.warnings, ...plan.warnings]
-    const sessionNote = fetched.sessionHeaderApplied
-      ? 'session-header: static fallback'
-      : 'session-header: host-native'
+    const sessionNote = adapter.detectHostSessionHeader !== undefined
+      ? (fetched.sessionHeaderApplied ? 'session-header: static fallback' : 'session-header: host-native')
+      : undefined
+    const noChangeSessionSuffix = sessionNote !== undefined ? `; ${sessionNote}` : ''
+    const wroteSessionSuffix = sessionNote !== undefined ? ` (${sessionNote})` : ''
 
     if (plan.ops.length === 0) {
       if (!canonicalDeepEqual(record.managedRoutes, plan.nextManagedRoutes)) {
@@ -319,7 +350,7 @@ export async function runOfficialSyncRound(deps: OfficialSyncDeps): Promise<Offi
         reason: 'no-change',
         warnings: allWarnings,
         text: [
-          `${adapter.id}: up to date (${fetched.totalModels} models across ${fetched.providers.length} custom providers; ${sessionNote})`,
+          `${adapter.id}: up to date (${fetched.totalModels} models across ${fetched.providers.length} custom providers${noChangeSessionSuffix})`,
           ...plan.lines,
           ...allWarnings,
         ].join('\n'),
@@ -336,7 +367,7 @@ export async function runOfficialSyncRound(deps: OfficialSyncDeps): Promise<Offi
       reason: 'wrote',
       warnings: allWarnings,
       text: [
-        `${adapter.id}: synced ${fetched.totalModels} models across ${fetched.providers.length} custom providers (${sessionNote})`,
+        `${adapter.id}: synced ${fetched.totalModels} models across ${fetched.providers.length} custom providers${wroteSessionSuffix}`,
         ...plan.lines,
         ...allWarnings,
       ].join('\n'),
