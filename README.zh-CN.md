@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/c3f9c8b1-ea5e-470c-b8a8-60a81fc5c20a
 - **定时刷新。** `intervalMinutes` 周期轮（默认 240，即 4 小时）加 `startupDelaySeconds` 启动延迟（默认 5 秒）；每轮自动刷新输出的报告与手动刷新完全相同。`0` 表示关闭周期（仅启动时刷一次）。配置变更时周期会实时重新挂载（`src/index.ts`）。
 - **变更报告 / diff。** 每轮报告新增/移除的模型 id（`diffModelIds`）；`settings` 模式下还会对照当前原始 settings 报告新增/移除/变更的条目（`diffEntries`，`diff.ts`）。被丢弃（dropped）与降级（degraded）的条目连同原因一并报告。
 - **`modelSync` 服务。** 对外暴露 `modelSync` 服务（`syncNow()`），UI 调用它即可强制跑一轮刷新并读取报告。
-- **`/model-sync` 命令。** 插件自行通过共享的 dsh 命令注册表（`@deepseek-ai/dsh-commands`）注册 `/model-sync` 斜杠命令，所有交互式 UI 自动发现。裸 `/model-sync` 对 Builtin Provider 执行 `pi.dev` 同步（自动跳过已迁移到官方同步轨道的 provider）。子命令：
+- **`/model-sync` 命令。** 插件自行通过共享的 dsh 命令注册表（`@deepseek-ai/dsh-commands`）注册 `/model-sync` 斜杠命令，所有交互式 UI 自动发现。裸 `/model-sync` 会先检查当前 profile 是否还有已支持但未迁移的 Builtin Provider（且之前未拒绝过迁移）：若存在且宿主支持交互询问，先询问是否迁移——答 **否** 会记住你的选择，后续再跑 `/model-sync` 正常同步且不再询问；答 **是** 会弹出多选列表供勾选要迁移的 Provider 并自动完成迁移——随后执行一轮 `pi.dev` Builtin Provider 同步（自动跳过已迁移到官方同步轨道的 provider）。子命令：
   - `/model-sync <provider>`（如 `/model-sync go`、`/model-sync zai-cn`、`/model-sync zai`）：手动从厂商官方 models API 同步最新模型；未适配的 provider 显式返回「不支持」。
   - `/model-sync migrate <provider> [--all-profiles] [--confirm]`（兼容 `migrate-go`）：从已有 Builtin Provider 提取 Key，单次确认与备份后创建按协议拆分的独立 Managed Custom Provider、删除旧 Builtin Provider、自动改写 `agent-default-model`，并启用默认 60 分钟自动更新。
   - `/model-sync rollback <provider> [--confirm]`：还原旧 Builtin Provider 与 `agent-default-model`、删除新建 Custom Provider、停止定时同步。

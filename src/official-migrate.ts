@@ -43,7 +43,9 @@ import {
 import type { ModelHintsByProtocol } from './pi-ai-host.ts'
 import {
   cleanupLegacyGoStoreKeys,
+  createOfficialMigratePromptStore,
   createOfficialMigrationStore,
+  type OfficialMigratePromptStore,
   type OfficialMigrationRecord,
   type OfficialMigrationStore,
 } from './official-store.ts'
@@ -579,7 +581,7 @@ async function prepareProfilePlan(
 
 export async function runOfficialMigrate(
   deps: OfficialMigrateDeps,
-  options: { allProfiles?: boolean; confirm?: boolean; agent?: unknown; signal?: AbortSignal } = {},
+  options: { allProfiles?: boolean; confirm?: boolean; skipConfirm?: boolean; agent?: unknown; signal?: AbortSignal } = {},
 ): Promise<MigrateCommandResult> {
   const fs = deps.fs ?? createDefaultMigrateFs()
   const targetsRes = await resolveTargetProfiles(deps, options.allProfiles === true)
@@ -628,18 +630,20 @@ export async function runOfficialMigrate(
   }
   previewLines.push(`• 迁移后将自动开启每 ${deps.config.intervalMinutes} 分钟同步一次官方最新模型（可通过 /model-sync rollback ${deps.adapter.aliases[0] ?? deps.adapter.id} 回退）。`)
 
-  const ask = deps.resolveAsk?.()
-  const consent = await askSingleConfirmation(
-    ask,
-    'official-migrate-confirm',
-    previewLines.join('\n'),
-    `迁移 ${deps.adapter.displayName}`,
-    LABEL_MIGRATE,
-    options.confirm === true,
-    { agent: options.agent, signal: options.signal },
-  )
-  if (!consent.confirmed) {
-    return { kind: 'error', text: consent.error }
+  if (options.skipConfirm !== true) {
+    const ask = deps.resolveAsk?.()
+    const consent = await askSingleConfirmation(
+      ask,
+      'official-migrate-confirm',
+      previewLines.join('\n'),
+      `迁移 ${deps.adapter.displayName}`,
+      LABEL_MIGRATE,
+      options.confirm === true,
+      { agent: options.agent, signal: options.signal },
+    )
+    if (!consent.confirmed) {
+      return { kind: 'error', text: consent.error }
+    }
   }
 
   // Apply writes; on failure, byte-restore backed up patch files & store
@@ -694,6 +698,7 @@ export async function runOfficialMigrate(
           : {}),
       }
       await plan.store.write(record)
+      await createOfficialMigratePromptStore(accessor, plan.target.profileKey).clearDeclined(deps.adapter.id).catch(() => {})
       if (deps.adapter.id === 'opencode-go') {
         await cleanupLegacyGoStoreKeys(accessor, plan.target.profileKey, Object.values(deps.config.routes))
       }
@@ -915,4 +920,201 @@ export async function runOfficialStatus(
   }
 
   return { kind: 'success', text: lines.join('\n') }
+}
+
+const PROMPT_CONSENT_ID = 'official-migrate-prompt-consent'
+const PROMPT_SELECT_ID = 'official-migrate-prompt-select'
+const LABEL_PROMPT_YES = '是，选择要迁移的 Provider'
+const LABEL_PROMPT_NO = '否，暂不迁移（以后不再询问）'
+
+export interface InteractiveMigratePromptOptions {
+  profileKey: string | undefined
+  settings: SettingsService | undefined
+  ask: AskServiceShape | undefined
+  adapters: readonly UpstreamProviderAdapter[]
+  configFor: (adapter: UpstreamProviderAdapter) => OfficialAdapterConfig
+  migrationStoreFor: (adapterId: string) => OfficialMigrationStore | undefined
+  promptStore: OfficialMigratePromptStore | undefined
+  migrateOne: (adapter: UpstreamProviderAdapter) => Promise<MigrateCommandResult>
+  agent?: unknown
+  signal?: AbortSignal
+  now?: () => number
+}
+
+export interface InteractiveMigratePromptResult {
+  prompted: boolean
+  lines: string[]
+  migratedAdapterIds: string[]
+  declinedAdapterIds: string[]
+}
+
+/**
+ * Interactive prompt run on bare `/model-sync`: detects supported Official Sync
+ * providers configured as unmigrated Builtin Providers that the user has not
+ * previously declined, asks Yes/No via `userQuestions`, persists No so `/model-sync`
+ * stays silent next time, or presents a multi-select checklist to migrate selected
+ * providers automatically.
+ */
+export async function runInteractiveMigratePrompt(
+  options: InteractiveMigratePromptOptions,
+): Promise<InteractiveMigratePromptResult> {
+  const emptyResult: InteractiveMigratePromptResult = {
+    prompted: false,
+    lines: [],
+    migratedAdapterIds: [],
+    declinedAdapterIds: [],
+  }
+  if (
+    options.profileKey === undefined
+    || options.settings === undefined
+    || options.ask === undefined
+    || options.promptStore === undefined
+  ) {
+    return emptyResult
+  }
+
+  const llmDesc = options.settings.describe().find((d) => d.ns === 'llm-pi-ai')
+  const providers = (llmDesc?.user?.providers as Record<string, unknown> | undefined) ?? {}
+  const pref = await options.promptStore.read()
+
+  const eligible: UpstreamProviderAdapter[] = []
+  for (const adapter of options.adapters) {
+    const rawBuiltin = providers[adapter.builtinProviderId]
+    if (rawBuiltin === undefined || rawBuiltin === null || typeof rawBuiltin !== 'object' || Array.isArray(rawBuiltin)) {
+      continue
+    }
+    const migrated = await options.migrationStoreFor(adapter.id)?.read().catch(() => undefined)
+    if (migrated !== undefined) continue
+    if (pref.declinedAdapters[adapter.id] !== undefined) continue
+    eligible.push(adapter)
+  }
+
+  if (eligible.length === 0) {
+    return emptyResult
+  }
+
+  const isAborted = (): boolean => options.signal?.aborted === true
+
+  const askContext: Record<string, unknown> = {
+    ...(options.agent === undefined ? {} : { agent: options.agent }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  }
+
+  const summaryNames = eligible.map((a) => `${a.displayName} (${a.id})`).join('、')
+  let consentResp
+  try {
+    consentResp = await options.ask.ask({
+      questions: [{
+        id: PROMPT_CONSENT_ID,
+        question: `检测到当前配置中以下官方模型 API 已受支持但尚未迁移：${summaryNames}。\n是否现在将它们迁移为独立 Custom Provider（改由官方 API 实时更新，不受宿主内置目录滞后限制）？`,
+        header: '官方模型同步迁移',
+        options: [
+          {
+            label: LABEL_PROMPT_YES,
+            description: '下一步勾选需要迁移的 Provider 并自动执行迁移',
+          },
+          {
+            label: LABEL_PROMPT_NO,
+            description: '记住本次选择，下次运行 /model-sync 直接正常同步、不再提示',
+          },
+        ],
+        multiSelect: false,
+      }],
+      ...askContext,
+    })
+  } catch {
+    // Channel dismissed/unavailable/aborted: do NOT record decline; continue normal sync
+    return { ...emptyResult, prompted: true }
+  }
+
+  if (isAborted()) {
+    return { ...emptyResult, prompted: true }
+  }
+
+  const consentAnswer = (consentResp?.answers ?? []).find((item) => item.id === PROMPT_CONSENT_ID)
+  const consentSelected = consentAnswer?.selected ?? []
+  const choseYes = consentSelected.includes(LABEL_PROMPT_YES)
+  const choseNo = consentSelected.includes(LABEL_PROMPT_NO)
+
+  if (choseNo && !choseYes) {
+    const ids = eligible.map((a) => a.id)
+    await options.promptStore.markDeclined(ids, 'user-declined', options.now?.())
+    return {
+      prompted: true,
+      lines: [
+        `已记录：不再在 /model-sync 中提示迁移 [${ids.join(', ')}]（随时可手动运行 /model-sync migrate <provider>）。`,
+      ],
+      migratedAdapterIds: [],
+      declinedAdapterIds: ids,
+    }
+  }
+
+  if (!choseYes) {
+    return { ...emptyResult, prompted: true }
+  }
+
+  let selectResp
+  try {
+    selectResp = await options.ask.ask({
+      questions: [{
+        id: PROMPT_SELECT_ID,
+        question: '请勾选需要立即迁移的 Provider（将自动备份配置、创建独立 Custom Provider、删除原 Builtin Provider 并开启自动更新）：',
+        header: '选择要迁移的 Provider',
+        options: eligible.map((adapter) => {
+          const routes = Object.values(options.configFor(adapter).routes).join(', ')
+          return {
+            label: adapter.id,
+            description: `${adapter.displayName} → ${routes}`,
+          }
+        }),
+        multiSelect: true,
+      }],
+      ...askContext,
+    })
+  } catch {
+    return { ...emptyResult, prompted: true }
+  }
+
+  if (isAborted()) {
+    return { ...emptyResult, prompted: true }
+  }
+
+  const selectAnswer = (selectResp?.answers ?? []).find((item) => item.id === PROMPT_SELECT_ID)
+  const selectedIds = selectAnswer?.selected ?? []
+  const chosen = eligible.filter((a) => selectedIds.includes(a.id))
+  const unchecked = eligible.filter((a) => !selectedIds.includes(a.id))
+
+  if (chosen.length === 0) {
+    return { ...emptyResult, prompted: true }
+  }
+
+  const lines: string[] = []
+  const migratedAdapterIds: string[] = []
+  const declinedAdapterIds: string[] = []
+
+  for (const adapter of chosen) {
+    try {
+      const res = await options.migrateOne(adapter)
+      if (res.text.trim().length > 0) lines.push(res.text)
+      if (res.kind === 'success') {
+        migratedAdapterIds.push(adapter.id)
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      lines.push(`migrate ${adapter.id} failed: ${msg}`)
+    }
+  }
+
+  if (unchecked.length > 0) {
+    const uncheckedIds = unchecked.map((a) => a.id)
+    await options.promptStore.markDeclined(uncheckedIds, 'unchecked', options.now?.())
+    declinedAdapterIds.push(...uncheckedIds)
+  }
+
+  return {
+    prompted: true,
+    lines,
+    migratedAdapterIds,
+    declinedAdapterIds,
+  }
 }
