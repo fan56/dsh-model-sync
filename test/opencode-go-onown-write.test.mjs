@@ -320,5 +320,53 @@ await checkAsync('H1/H4: record-read failure inside onOwnWrite keeps the C2 jour
   assert.ok(migrationStore.record?.appliedFingerprint !== undefined, 'the record was re-persisted')
 })
 
+// ---------------------------------------------------------------------------
+// P2-②: an unset that empties the LAST section must not persist the
+// degenerate `appliedIdentityRoutes: []` (constant sha256('{}') identity)
+// ---------------------------------------------------------------------------
+
+await checkAsync('P2-②: unset on the last present route drops the applied-state fields (never appliedIdentityRoutes: [])', async () => {
+  const routes = ['opencode-go']
+  const source = {
+    ns: 'llm-pi-ai', revision: 1,
+    user: { providers: {} }, // the unset already removed the section
+  }
+  const prior = {
+    planHash: 'p1',
+    appliedIdentity: fingerprintGoIdentity(
+      readGoProviderSections({ ns: 'llm-pi-ai', revision: 1, user: { providers: { 'opencode-go': { apiKeyEnv: 'K' } } } }, routes),
+      ['opencode-go'],
+    ),
+    appliedIdentityRoutes: ['opencode-go'],
+    appliedManagedIds: { 'opencode-go': ['hy4'] },
+    appliedFingerprint: 'stale-fp',
+  }
+  const next = ownWriteRecordUpdate({ record: prior, source, routes, route: 'opencode-go', managedIds: [], unset: true })
+  assert.equal(next.appliedIdentity, undefined, 'no constant identity persisted')
+  assert.equal(next.appliedIdentityRoutes, undefined, 'no empty route set persisted')
+  assert.equal(next.appliedFingerprint, undefined, 'no constant-derived fingerprint persisted')
+  assert.equal(next.planHash, 'p1', 'unrelated record fields survive')
+  assert.deepEqual(next.appliedManagedIds, {}, 'the unset route leaves no managed-id residue')
+  // The read side must agree: no record state is derivable from it (gate closed).
+  assert.notEqual(migrationStatusOf(source, next, routes).state, 'applied')
+})
+
+await checkAsync('P2-②: a normal unset with a surviving section keeps the applied-state fields', async () => {
+  const routes = ['opencode-go', 'opencode-go-msg']
+  const source = {
+    ns: 'llm-pi-ai', revision: 1,
+    user: { providers: { 'opencode-go': { apiKeyEnv: 'K', models: [{ id: 'hy4' }] } } },
+  }
+  const prior = {
+    appliedIdentityRoutes: ['opencode-go', 'opencode-go-msg'],
+    appliedManagedIds: { 'opencode-go': ['hy4'], 'opencode-go-msg': ['old'] },
+  }
+  const next = ownWriteRecordUpdate({ record: prior, source, routes, route: 'opencode-go-msg', managedIds: [], unset: true })
+  assert.deepEqual(next.appliedIdentityRoutes, ['opencode-go'], 'identity shrinks to the surviving section')
+  assert.ok(typeof next.appliedIdentity === 'string' && next.appliedIdentity.length === 64, 'a real identity hash is persisted')
+  assert.deepEqual(next.appliedManagedIds, { 'opencode-go': ['hy4'] }, 'the unset route drops its managed ids; the survivor keeps them')
+  assert.equal(migrationStatusOf(source, next, routes).state, 'applied', 'the surviving applied state still reads as applied')
+})
+
 console.log(`\n${passed} passed, ${failed} failed`)
 if (failed > 0) process.exit(1)

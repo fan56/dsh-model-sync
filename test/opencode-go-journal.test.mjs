@@ -20,9 +20,9 @@ import { goOwnershipKey, mapGoModelToProfile, profileHash } from '../lib/opencod
 import { fingerprintKey, parseGoModelsPayload } from '../lib/opencode-go-source.js'
 import { runGoSyncRound } from '../lib/opencode-go-sync.js'
 import {
-  appliedFingerprintOf,
   fingerprintGoIdentity,
   migrationStatusOf,
+  ownWriteRecordUpdate,
   readGoProviderSections,
 } from '../lib/opencode-go-migration.js'
 import {
@@ -172,26 +172,25 @@ function appliedRecord(settings, extra = {}) {
 
 /** Mirror of index.ts's onOwnWrite: re-persist the applied fingerprint. */
 function recordPersister(migrationStore, settings, opts = {}) {
-  return async (route, managedIds) => {
+  return async (route, managedIds, info = {}) => {
     if (opts.throws === true) throw new Error('migration record store full (seam)')
     const prior = await migrationStore.read()
     const desc = settings.describe().find((d) => d.ns === 'llm-pi-ai')
-    const sections = readGoProviderSections(desc, ROUTE_IDS)
-    // Mirror of the 0.12.0 index.ts fix: shrink the identity route set to the
-    // sections that still exist, so unset legacy routes never leave a phantom
-    // `{}` entry that flips the gate to drifted forever.
-    const presentRoutes = Object.keys(sections ?? {})
-    const appliedIdentityRoutes = (prior?.appliedIdentityRoutes ?? presentRoutes)
-      .filter((routeName) => presentRoutes.includes(routeName))
-    const identity = fingerprintGoIdentity(sections, appliedIdentityRoutes)
-    const appliedManagedIds = { ...(prior?.appliedManagedIds ?? {}), [route]: [...managedIds].sort() }
-    await migrationStore.write({
-      ...(prior ?? {}),
-      appliedIdentity: identity,
-      appliedIdentityRoutes,
-      appliedManagedIds,
-      appliedFingerprint: appliedFingerprintOf(identity, appliedManagedIds),
+    // P2-② alignment: drive the REAL ownWriteRecordUpdate — the exact code
+    // index.ts runs — instead of a hand-rolled shrink. The old mirror could
+    // persist an EMPTY identity route set (constant sha256('{}') identity),
+    // which the migrationStateOf read-side guard now (correctly) refuses to
+    // honor; the real updater includes the just-written route, so the
+    // re-committed record stays honestly `applied`.
+    const next = ownWriteRecordUpdate({
+      record: prior,
+      source: desc,
+      routes: ROUTE_IDS,
+      route,
+      managedIds,
+      unset: info?.unset === true,
     })
+    await migrationStore.write(next)
   }
 }
 

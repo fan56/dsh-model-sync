@@ -51,7 +51,6 @@ export interface HostCatalogLlmSeam {
 /** Why the host catalog could not be read (carried verbatim in reports). */
 export type HostCatalogUnavailable =
   | 'llm-service-unavailable'
-  | 'discovery-unregistered'
   | 'discovery-failed'
   | 'empty-catalog'
 
@@ -64,6 +63,11 @@ export type GoHostCatalogResult =
  * ids are dropped; the result is deterministic for report/plan hashing.
  */
 export function parseGoHostCatalogModels(models: readonly HostDiscoveredModel[]): string[] {
+  // P1-2: the reply comes from a host seam whose shape we do not control — a
+  // non-array reply (a buggy adapter) must degrade to "no ids" here, never
+  // throw a TypeError out of the for-of. The caller maps [] to the structured
+  // `empty-catalog` result, keeping the never-throw contract.
+  if (!Array.isArray(models)) return []
   const ids = new Set<string>()
   for (const model of models) {
     if (model === null || typeof model !== 'object') continue
@@ -90,7 +94,9 @@ export async function loadHostGoCatalogIds(
 ): Promise<GoHostCatalogResult> {
   const provider = options.provider ?? HOST_CATALOG_PROVIDER
   const settingsNs = options.settingsNs ?? HOST_CATALOG_SETTINGS_NS
-  if (llm === undefined || typeof llm.discoverModels !== 'function') {
+  // P1-2: `== null` — an explicitly-injected null must take the structured
+  // unavailable path, not TypeError on member access.
+  if (llm == null || typeof llm.discoverModels !== 'function') {
     return {
       ok: false,
       reason: 'llm-service-unavailable',

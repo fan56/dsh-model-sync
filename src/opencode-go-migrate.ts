@@ -34,6 +34,7 @@ import {
   type GoPlannedRouteFields,
 } from './opencode-go-planner.ts'
 import type { GoModelRecord } from './opencode-go-source.ts'
+import { HOST_CATALOG_PROVIDER } from './opencode-go-host-catalog.ts'
 import type { SettingsModelProfile } from './translate.ts'
 import {
   appliedFingerprintOf,
@@ -459,7 +460,17 @@ export function buildMigrationPlan(input: BuildPlanInput): MigrationPlan {
   // are NOT desired — the host would reject the whole mutate. Lag ids keep
   // their official record (publicCatalogIds) for reporting, and leftovers on
   // routes get their own `host-catalog-lag` treatment below.
-  const hostSet = input.hostCatalogIds === undefined ? undefined : new Set(input.hostCatalogIds)
+  //
+  // P1-1 scope: the host validates ids against its runtime catalog ONLY for
+  // the route reusing the builtin catalog — the one NAMED after the catalog
+  // provider id (`go.routes.chat === 'opencode-go'`, the default). A custom
+  // chat route name keeps its own api/baseURL (no catalog reuse), so the
+  // intersection filter and the whole host-catalog-lag classification are off
+  // for it: every official entry is desired and nothing is filtered.
+  const catalogReuseTarget = targetRoute === HOST_CATALOG_PROVIDER
+  const hostSet = input.hostCatalogIds === undefined || !catalogReuseTarget
+    ? undefined
+    : new Set(input.hostCatalogIds)
   const hostCatalogAvailable = hostSet !== undefined
   const hostCatalogLagIds = hostSet === undefined
     ? []
@@ -632,10 +643,12 @@ export function buildMigrationPlan(input: BuildPlanInput): MigrationPlan {
     // Default keep. Delete only when the classification's own flag is set AND
     // the row is in this plan. `unclassified` (no public catalog) is never
     // deletable. `host-catalog-lag` (0.12.1): a PLUGIN-WRITTEN leftover the
-    // host catalog does not know is removed — keeping it would make the host
-    // reject every mutate of the route (and the id auto-returns after the
-    // host upgrades); a user-owned/modified/overridden leftover is kept with
-    // an explicit warning reason instead.
+    // host catalog does not know is removed from the CATALOG-REUSE route —
+    // keeping it there would make the host reject every mutate of the route
+    // (and the id auto-returns after the host upgrades). P1-1 scope: only the
+    // builtin catalog route is validated against the runtime catalog, so the
+    // immediate removal fires only on it; a preserved legacy/custom route
+    // carries its own api/baseURL and keeps such ids as ordinary content.
     const mayDelete = kind === 'user-extra' ? pruneUserExtra : kind === 'unknown-retired' ? adopt : false
     for (const loc of locations) {
       if (kind === 'host-catalog-lag') {
@@ -644,7 +657,8 @@ export function buildMigrationPlan(input: BuildPlanInput): MigrationPlan {
         const pluginWritten = (prior?.appliedManagedIds?.[loc.route] ?? []).includes(id)
         const hashMatches = officialProfile !== undefined && profileHash(loc.profile) === profileHash(officialProfile)
         const overridden = (overrideIdsByRoute.get(loc.route) ?? new Set()).has(id)
-        if (pluginWritten && hashMatches && !overridden) {
+        const catalogReuseLocation = loc.route === targetRoute
+        if (catalogReuseLocation && pluginWritten && hashMatches && !overridden) {
           idActions.push({
             id, op: 'delete', route: loc.route, kind, pinned: false, profile: loc.profile,
             reason: 'host-catalog-lag: the host runtime catalog does not know this plugin-written id; removed so the route stays writable (auto-restored after the host upgrades)',
@@ -652,9 +666,11 @@ export function buildMigrationPlan(input: BuildPlanInput): MigrationPlan {
         } else {
           idActions.push({
             id, op: 'keep', route: loc.route, kind, pinned: false, profile: loc.profile,
-            reason: pluginWritten && !hashMatches
-              ? 'host-catalog-lag: user-modified value kept as-is — 宿主目录不认识该 id，宿主可能拒绝本路由写入；请迁移到自定义路由或等待宿主升级'
-              : 'host-catalog-lag: user-owned/overridden value kept as-is — 宿主目录不认识该 id，宿主可能拒绝本路由写入；请迁移到自定义路由或等待宿主升级',
+            reason: !catalogReuseLocation
+              ? `host-catalog-lag: kept — route ${loc.route} does not reuse the builtin catalog (its own api/baseURL), so the host does not validate its ids against the runtime catalog`
+              : pluginWritten && !hashMatches
+                ? 'host-catalog-lag: user-modified value kept as-is — 宿主目录不认识该 id，宿主可能拒绝本路由写入；请迁移到自定义路由或等待宿主升级'
+                : 'host-catalog-lag: user-owned/overridden value kept as-is — 宿主目录不认识该 id，宿主可能拒绝本路由写入；请迁移到自定义路由或等待宿主升级',
           })
         }
         continue
@@ -995,6 +1011,20 @@ async function readRecord(deps: { migrationStore: MigrationStateStore }): Promis
   }
 }
 
+/**
+ * P2-③: the WRITE path's record read. A store that offers `readStrict` gets
+ * its errors surfaced (H4: write paths must see store errors, never "no prior
+ * record"); legacy stores without the method keep the old swallowing `read`.
+ * applyMigration maps a surfaced error to a `write-failed` refusal — the
+ * consent gate would most likely catch the diverging planHash anyway, but
+ * refusing on the real cause is truthful and cheaper to diagnose.
+ */
+async function readRecordForApply(deps: { migrationStore: MigrationStateStore }): Promise<MigrationRecord | undefined> {
+  const store = deps.migrationStore
+  if (typeof store.readStrict !== 'function') return readRecord(deps)
+  return await store.readStrict()
+}
+
 function llmDescriptor(settings: SettingsService | undefined): SettingsDescriptor | undefined {
   return settings?.describe().find((desc) => desc.ns === 'llm-pi-ai')
 }
@@ -1035,28 +1065,29 @@ function routeOps(
   const data = rawRoute(desc, route)
   const ops: SettingsMutationOp[] = []
   if (mode === 'managed') {
-    // H3 scope: field ownership (apiKeyEnv) + legacy-field stripping apply ONLY
-    // in managed mode — the single managed route. A KEPT legacy route is a
-    // handwritten custom route that NEEDS api/baseURL (and its own
-    // displayName/apiKeyEnv) to be servable: stripping or rewriting fields
-    // would break it, so preserve mode touches models only.
+    // H3 scope: field ownership (apiKeyEnv) applies ONLY in managed mode —
+    // the single managed route. A KEPT legacy route is a handwritten custom
+    // route that NEEDS api/baseURL (and its own displayName/apiKeyEnv) to be
+    // servable: stripping or rewriting fields would break it, so preserve
+    // mode touches models only.
     for (const field of OWNED_FIELDS) {
       if (data?.[field] !== fields[field]) {
         ops.push({ op: 'set', path: ['providers', route, field], value: fields[field] })
       }
     }
-    // Catalog-reuse: strip legacy `api`/`baseURL` so the host reuses pi-ai's
-    // builtin catalog provider for this route. Only the BUILTIN catalog
-    // provider id ('opencode-go') reuses the catalog — a custom chat route
-    // name keeps its api/baseURL. Empty-string values are broken (the host
-    // rejects them) and are stripped on any route.
-    const stripCatalogReuse = route === 'opencode-go'
-    for (const field of GO_LEGACY_ROUTE_FIELDS) {
-      const value = data?.[field]
-      if (value === undefined) continue
-      if (value === '' || stripCatalogReuse) {
-        ops.push({ op: 'unset', path: ['providers', route, field] })
-      }
+  }
+  // Catalog-reuse: strip legacy `api`/`baseURL` so the host reuses pi-ai's
+  // builtin catalog provider for this route. Only the BUILTIN catalog
+  // provider id ('opencode-go') reuses the catalog — a custom chat route
+  // name keeps its api/baseURL. P2-①: empty-string values are broken in BOTH
+  // modes (the host rejects `api: ""` outright, whatever the route), so the
+  // empty-string unset is deliberately OUTSIDE the managed-mode branch.
+  const stripCatalogReuse = route === 'opencode-go'
+  for (const field of GO_LEGACY_ROUTE_FIELDS) {
+    const value = data?.[field]
+    if (value === undefined) continue
+    if (value === '' || stripCatalogReuse) {
+      ops.push({ op: 'unset', path: ['providers', route, field] })
     }
   }
   const sorted = [...models].sort((a, b) => a.id.localeCompare(b.id))
@@ -1274,7 +1305,12 @@ export async function applyMigration(
   if (deps.hostCatalogIds === null) {
     return applyFailure('host-catalog-unavailable', '', '', 'host runtime catalog unavailable; refusing to write (fail-closed)')
   }
-  const prior = await readRecord(deps)
+  let prior: MigrationRecord | undefined
+  try {
+    prior = await readRecordForApply(deps)
+  } catch (err) {
+    return applyFailure('write-failed', '', '', `migration record unreadable (strict): ${errorText(err)}`)
+  }
   const plan = buildMigrationPlanFromDeps(deps, prior)
 
   // 1. Consent — every rejection below is ZERO writes. `--ack-managed` is a
@@ -1332,25 +1368,38 @@ export async function applyMigration(
     { routes: plan.routes, idActions: actionsToRun }, desc,
   )
 
-  // 0.12.1 H5 (fail-closed): a route whose post-apply models map still carries
-  // ids the host runtime catalog does not know WILL be rejected wholesale by
-  // the host — refuse the whole apply now, zero writes, instead of a raw host
-  // rejection mid-loop. Kept lag ids (user-owned/modified/override/pinned) are
-  // the only way to land here; the plan's delete rows already removed the
-  // plugin-written ones.
+  // 0.12.1 H5 (fail-closed): the route reusing the builtin catalog must not
+  // carry post-apply ids the host runtime catalog does not know — the host
+  // rejects that mutate wholesale, so refuse the whole apply now, zero
+  // writes, instead of a raw host rejection mid-loop. Kept lag ids
+  // (user-owned/modified/override/pinned) are the only way to land here; the
+  // plan's delete rows already removed the plugin-written ones.
+  //
+  // P1-1 scope: ONLY the catalog-reuse route is checked (the chat slot route
+  // named after the builtin provider id — managed mode strips its
+  // api/baseURL, so it is catalog-reuse post-apply even when it currently
+  // carries legacy fields). Preserved legacy/custom routes keep their own
+  // api/baseURL and are never validated against the runtime catalog, so
+  // unknown ids there are NOT a rejection risk — refusing them was the
+  // self-contradictory over-reach (the message told users to move ids to a
+  // custom route while blocking a route that IS one). A route whose ops are
+  // empty writes nothing this apply, so it cannot trip the host either.
   if (deps.hostCatalogIds !== undefined) {
     const hostSet = new Set(deps.hostCatalogIds)
     const blocked: string[] = []
     for (const planned of plan.routes) {
       if (planned.action === 'unset') continue
+      if (!(planned.slot === 'chat' && planned.route === HOST_CATALOG_PROVIDER)) continue
       const state = byRoute.get(planned.route)
       if (state === undefined) continue
+      const ops = routeOps(desc, planned.route, planned.fields, [...state.models.values()], 'managed')
+      if (ops.length === 0) continue
       const unknown = [...state.models.keys()].filter((id) => !hostSet.has(id))
       if (unknown.length > 0) blocked.push(`${planned.route}: ${unknown.join(', ')}`)
     }
     if (blocked.length > 0) {
       return applyFailure('host-catalog-unknown-models', plan.planHash, plan.confirmCode,
-        `the post-apply routes would still carry ids the host runtime catalog does not know (${blocked.join('; ')}) — the host would reject the whole mutate; move these ids to a custom route (with api/baseURL), remove them, or wait for the host upgrade; zero writes`)
+        `the post-apply managed route would still carry ids the host runtime catalog does not know (${blocked.join('; ')}) — the host would reject the whole mutate; move these ids to a custom route (with api/baseURL), remove them, or wait for the host upgrade; zero writes`)
     }
   }
 

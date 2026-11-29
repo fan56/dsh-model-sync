@@ -15,6 +15,7 @@ import {
   hashCanonical,
   verifyConsent,
   buildMigrationPlan,
+  applyMigration,
 } from '../lib/opencode-go-migrate.js'
 import { parseGoModelsPayload } from '../lib/opencode-go-source.js'
 import {
@@ -139,6 +140,14 @@ function createHarness({
   configOverrides = {},
   /** 0.12.1: explicit host catalog override (default = fixture ∪ configured ids). */
   hostCatalogIds,
+  /**
+   * P0: resolve the host catalog through the REAL llm.discoverModels path by
+   * REMOVING the GO_HOST_CATALOG_SERVICE seam. 'ok' = a working fake adapter;
+   * 'empty' = an adapter answering an empty catalog; 'throwing' = a failing
+   * adapter; 'absent' = no llm service at all. The catalog used by 'ok' is
+   * `hostCatalogIds` when given, else the same default union as the seam.
+   */
+  hostCatalogViaLlm,
 } = {}) {
   const settings = mockSettings(initialRoutes)
   const logs = []
@@ -212,6 +221,32 @@ function createHarness({
     }
   }
   if (mutex !== undefined) services[GO_MIGRATION_MUTEX_SERVICE] = mutex
+  const llmDiscoveryCalls = []
+  if (hostCatalogViaLlm !== undefined) {
+    delete services[GO_HOST_CATALOG_SERVICE]
+    const viaLlmCatalog = hostCatalogIds !== undefined ? hostCatalogIds : [
+      ...new Set([
+        ...entries.map((entry) => entry.id),
+        ...roundEntries.map((entry) => entry.id),
+        ...Object.values(initialRoutes).flatMap((section) =>
+          section !== null && typeof section === 'object' && Array.isArray(section.models)
+            ? section.models.map((model) => model?.id).filter((id) => typeof id === 'string')
+            : []),
+      ]),
+    ].sort((a, b) => a.localeCompare(b))
+    if (hostCatalogViaLlm === 'ok') {
+      services.llm = {
+        discoverModels: async (settingsNs, request) => {
+          llmDiscoveryCalls.push({ settingsNs, provider: request?.provider })
+          return viaLlmCatalog.map((id) => ({ id }))
+        },
+      }
+    } else if (hostCatalogViaLlm === 'empty') {
+      services.llm = { discoverModels: async () => [] }
+    } else if (hostCatalogViaLlm === 'throwing') {
+      services.llm = { discoverModels: async () => { throw new Error('discovery backend exploded (seam)') } }
+    } // 'absent': no llm service at all
+  }
 
   const ctx = {
     settings,
@@ -234,7 +269,7 @@ function createHarness({
   }
   return {
     settings, logs, fetchCalls, timers, state, invoke, services,
-    migrationStore, ownership, counters, rewriteLog,
+    migrationStore, ownership, counters, rewriteLog, llmDiscoveryCalls,
     dispose: () => { for (const d of state.disposers) d() },
   }
 }
@@ -899,15 +934,12 @@ await checkAsync('O1 #7 (S8c): a stuck applying flag still lets a later rollback
   h.dispose()
 })
 
-if (failed > 0) {
-  console.error(`\n${failed} test(s) failed, ${passed} passed`)
-  process.exit(1)
-}
-console.log(`\nAll ${passed} assertions passed.`)
-
 // ---------------------------------------------------------------------------
 // 0.12.1 host-catalog intersection (incident migrate-go 20261129-114103)
 // ---------------------------------------------------------------------------
+// P3: the block below was appended AFTER the original "All N assertions
+// passed." summary, printing the tally twice (and early). The file-end
+// summary is now the only one.
 
 const LAG_ENTRY = { id: 'beam-free', name: 'beam-free', protocols: ['chat-completions'], baseUrls: {}, inputModalities: ['text'] }
 
@@ -1024,6 +1056,156 @@ await checkAsync('H3: the builtin chat route still strips legacy api/baseURL thr
   const section = h.settings.state.get('opencode-go')
   assert.equal(section.api, undefined, 'builtin route api stripped (catalog-reuse)')
   assert.equal(section.baseURL, undefined, 'builtin route baseURL stripped')
+  h.dispose()
+})
+
+// ---------------------------------------------------------------------------
+// agy re-review convergence: P0 (production path), P1-1 (scope), P2-① (strip)
+// ---------------------------------------------------------------------------
+
+await checkAsync('P0: migrate plan/apply drive the REAL llm.discoverModels path (no GO_HOST_CATALOG_SERVICE seam)', async () => {
+  // The escape hatch that let 0.12.0's fault back in: with no seam injected,
+  // migrateDeps used to fall back to the official listing itself as the
+  // catalog, bypassing the intersection AND the fail-closed refusal entirely.
+  // Production has no seam — this test pins the real resolution path.
+  const h = createHarness({
+    initialRoutes: { 'opencode-go': LEGACY_CHAT },
+    entries: [...OFFICIAL, LAG_ENTRY],
+    // Host catalog via llm: the fixture minus beam-free (the asar-29 shape).
+    hostCatalogViaLlm: 'ok',
+    hostCatalogIds: OFFICIAL.map((entry) => entry.id).concat(['custom-test-model']),
+  })
+  const planned = await h.invoke('migrate plan')
+  assert.equal(planned.kind, 'success', planned.text)
+  assert.match(planned.text, /beam-free/, 'lag id surfaced in the plan (not silently allowed)')
+  assert.match(planned.text, /host catalog: 官方有、宿主内置目录没有（未写入，宿主升级后自动纳入）: beam-free/)
+  assert.deepEqual(h.llmDiscoveryCalls, [{ settingsNs: 'llm-pi-ai', provider: 'opencode-go' }],
+    'the catalog came from the llm adapter seam, not from the entries fallback')
+  const plan = parsePlan(planned.text)
+  const applied = await h.invoke(`migrate apply --plan ${plan.planHash} --confirm ${plan.confirmCode} --ack-managed`)
+  assert.equal(applied.kind, 'success', applied.text)
+  assert.equal(idsOf(h.settings, 'opencode-go').includes('beam-free'), false, 'lag id never written through the real path')
+  assert.ok(idsOf(h.settings, 'opencode-go').includes('grok-4.7'), 'host-known desired ids written')
+  h.dispose()
+})
+
+await checkAsync('P0: unavailable/empty llm discovery fails migrate plan+apply CLOSED (no listing fallback)', async () => {
+  for (const shape of ['throwing', 'empty', 'absent']) {
+    const h = createHarness({
+      initialRoutes: { 'opencode-go': LEGACY_CHAT },
+      hostCatalogViaLlm: shape,
+    })
+    const planned = await h.invoke('migrate plan')
+    assert.equal(planned.kind, 'error', `${shape}: plan must refuse`)
+    assert.match(planned.text, /host-catalog-unavailable/, `${shape}: plan refusal names the reason`)
+    const applied = await h.invoke('migrate apply')
+    assert.equal(applied.kind, 'error', `${shape}: apply must refuse`)
+    assert.match(applied.text, /host-catalog-unavailable/, `${shape}: apply refusal names the reason`)
+    assert.equal(h.settings.mutations.length, 0, `${shape}: zero writes`)
+    h.dispose()
+  }
+})
+
+await checkAsync('P1-1: a kept legacy CUSTOM route with host-unknown ids no longer blocks apply', async () => {
+  // The over-reach: apply used to refuse the WHOLE migration because the
+  // preserved route carries an id the builtin catalog does not know — while
+  // the refusal text told the user to move ids to a custom route (which the
+  // route already IS). A preserved route has its own api/baseURL; the host
+  // never validates its ids against the runtime catalog.
+  const h = createHarness({
+    initialRoutes: {
+      'opencode-go': LEGACY_CHAT,
+      'opencode-go-msg': {
+        api: 'openai-completions',
+        baseURL: 'https://custom.example.invalid/v1',
+        displayName: 'My Own Go Route',
+        apiKeyEnv: 'MY_OWN_KEY',
+        models: [{ id: 'custom-unknown', name: 'custom-unknown', input: ['text'] }],
+      },
+    },
+    // Catalog knows the fixture + the chat-route user id, NOT custom-unknown.
+    hostCatalogIds: OFFICIAL.map((entry) => entry.id).concat(['custom-test-model']),
+  })
+  const planText = (await h.invoke('migrate plan')).text
+  const plan = parsePlan(planText)
+  const applied = await h.invoke(`migrate apply --plan ${plan.planHash} --confirm ${plan.confirmCode} --ack-managed`)
+  assert.equal(applied.kind, 'success', `apply must pass with a host-unknown id on a PRESERVED custom route: ${applied.text}`)
+  const kept = h.settings.state.get('opencode-go-msg')
+  assert.equal(kept.api, 'openai-completions', 'custom route fields preserved')
+  assert.deepEqual(idsOf(h.settings, 'opencode-go-msg'), ['custom-unknown'], 'the host-unknown id stays (user content)')
+  assert.ok(idsOf(h.settings, 'opencode-go').includes('grok-4.7'), 'the managed route still wrote')
+  h.dispose()
+})
+
+await checkAsync('P1-1: a plugin-written lag leftover on a PRESERVED legacy route is kept (no delete row, apply passes)', async () => {
+  const h = createHarness({
+    initialRoutes: {
+      'opencode-go': LEGACY_CHAT,
+      'opencode-go-msg': {
+        api: 'openai-completions',
+        baseURL: 'https://custom.example.invalid/v1',
+        displayName: 'My Own Go Route',
+        apiKeyEnv: 'MY_OWN_KEY',
+        models: [{ id: 'beam-free', name: 'beam-free', input: ['text'] }],
+      },
+    },
+    entries: [...OFFICIAL, LAG_ENTRY],
+    // Catalog knows the fixture ids + the chat route's user id, NOT beam-free.
+    hostCatalogIds: OFFICIAL.map((entry) => entry.id).concat(['custom-test-model']),
+    initialRecord: { appliedManagedIds: { 'opencode-go-msg': ['beam-free'] } },
+  })
+  const planText = (await h.invoke('migrate plan')).text
+  assert.match(planText, /does not reuse the builtin catalog/, 'the keep reason explains the P1-1 scope')
+  const plan = parsePlan(planText)
+  const applied = await h.invoke(`migrate apply --plan ${plan.planHash} --confirm ${plan.confirmCode} --ack-managed`)
+  assert.equal(applied.kind, 'success', applied.text)
+  assert.deepEqual(idsOf(h.settings, 'opencode-go-msg'), ['beam-free'],
+    'lag id KEPT on the preserved custom route (the host does not validate it there)')
+  h.dispose()
+})
+
+await checkAsync('P2-①: a kept legacy route with api:"" gets the empty string stripped, its real baseURL preserved', async () => {
+  const h = createHarness({
+    initialRoutes: {
+      'opencode-go': LEGACY_CHAT,
+      'opencode-go-msg': {
+        api: '',
+        baseURL: 'https://custom.example.invalid/v1',
+        displayName: 'Broken Api Route',
+        apiKeyEnv: 'MY_OWN_KEY',
+        models: [{ id: 'custom-test-model', name: 'custom-test-model', input: ['text'] }],
+      },
+    },
+  })
+  const plan = parsePlan((await h.invoke('migrate plan')).text)
+  const applied = await h.invoke(`migrate apply --plan ${plan.planHash} --confirm ${plan.confirmCode} --ack-managed`)
+  assert.equal(applied.kind, 'success', applied.text)
+  const kept = h.settings.state.get('opencode-go-msg')
+  assert.equal(kept.api, undefined, 'empty-string api is garbage the host rejects — stripped in preserve mode too')
+  assert.equal(kept.baseURL, 'https://custom.example.invalid/v1', 'the real baseURL is untouched')
+  h.dispose()
+})
+
+await checkAsync('P2-③: applyMigration refuses write-failed when the strict record read throws (no "no record" pretence)', async () => {
+  const h = createHarness({ initialRoutes: { 'opencode-go': LEGACY_CHAT } })
+  const result = await applyMigration(
+    { planHash: 'whatever', confirmCode: '000000', ackManaged: true },
+    {
+      settings: h.settings,
+      ownershipStore: h.ownership,
+      migrationStore: {
+        readStrict: async () => { throw new Error('models-store.json unreadable (seam)') },
+        async write() { throw new Error('must not be reached') },
+      },
+      logger: { info() {}, warn() {}, debug() {} },
+      entries: OFFICIAL, routes: {}, ref: 'OPENCODE_GO_API_KEY', keyFingerprint: 'fp', now: 1,
+      journalStore: undefined, profileKey: undefined,
+    },
+  )
+  assert.equal(result.ok, false)
+  assert.equal(result.reason, 'write-failed')
+  assert.match(result.text, /migration record unreadable \(strict\)/)
+  assert.equal(h.settings.mutations.length, 0, 'zero writes — the apply refused before any consent work')
   h.dispose()
 })
 

@@ -562,6 +562,31 @@ check('M1: a clean fully-managed legacy route still unsets (regression guard)', 
   assert.equal(codes(result).includes('legacy-route-kept'), false)
 })
 
+check('P3: a legacy route kept ONLY because of pinned ids names them in the kept warn', () => {
+  // Without the pinned entry the route would be fully-managed and unset; the
+  // keep must explain that pinned ids are the reason it survived.
+  const entries = [chatEntry('hy4'), msgEntry('legacy-msg')]
+  const fields = planGoRouteFields(entries)
+  const currentRoutes = {
+    'opencode-go-msg': routeState([{ id: 'legacy-msg', name: 'legacy-msg' }]),
+  }
+  const result = plan(entries, {
+    currentRoutes,
+    pinnedModels: ['legacy-msg'],
+    ownership: {
+      [goOwnershipKey('opencode-go-msg', 'keyfp')]: {
+        routeFields: fields,
+        managed: { 'legacy-msg': { hash: profileHash({ id: 'legacy-msg', name: 'legacy-msg' }) } },
+      },
+    },
+  })
+  const msg = result.routes.find((r) => r.slot === 'msg')
+  assert.equal(msg.unset, false, 'pinned ids block the unset')
+  const warn = result.report.find((e) => e.code === 'legacy-route-kept')
+  assert.ok(warn !== undefined, 'kept warn emitted')
+  assert.match(warn.message, /pinned: legacy-msg/, 'the warn names the pinned ids as the keep reason')
+})
+
 check('H3: legacy-fields-strip notice only fires for the builtin catalog provider route', () => {
   const entries = [chatEntry('hy4')]
   const currentRoutes = { 'opencode-go': routeState([], { api: 'openai-completions' }) }
@@ -569,6 +594,23 @@ check('H3: legacy-fields-strip notice only fires for the builtin catalog provide
   assert.ok(codes(builtin).includes('legacy-fields-strip'), 'builtin route gets the strip notice')
   const custom = plan(entries, { currentRoutes: { 'my-go-route': routeState([], { api: 'openai-completions' }) }, routes: { chat: 'my-go-route' } })
   assert.equal(codes(custom).includes('legacy-fields-strip'), false, 'custom chat route name keeps its api field (it needs it to serve)')
+})
+
+check('P1-1: a custom go.routes.chat name is never restricted by the host catalog', () => {
+  // A custom chat route keeps its own api/baseURL and does not reuse the
+  // builtin catalog — the host never validates its ids against the runtime
+  // catalog, so no filter, no lag report, no kept-host-unknown warning.
+  const entries = [chatEntry('hy4'), chatEntry('beam-free')]
+  const result = plan(entries, {
+    hostCatalogIds: ['hy4'],
+    currentRoutes: { 'my-go-route': routeState([{ id: 'user-lag', name: 'user-lag' }]) },
+    routes: { chat: 'my-go-route' },
+  })
+  const chat = result.routes.find((r) => r.slot === 'chat')
+  assert.deepEqual(chat.models.map((m) => m.id).sort(), ['beam-free', 'hy4', 'user-lag'],
+    'all official entries desired + user id kept — nothing filtered')
+  assert.equal(codes(result).includes('needs-host-catalog'), false, 'no lag report for a non-catalog route')
+  assert.equal(codes(result).includes('kept-host-unknown'), false, 'no host-unknown warning for a non-catalog route')
 })
 
 console.log(`\n${passed} passed, ${failed} failed`)

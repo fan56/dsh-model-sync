@@ -1509,6 +1509,47 @@ await checkAsync('H5b: host-known ids keep writing normally (no false refusal)',
   assert.equal(out.writtenRoutes.length, 1)
 })
 
+// P1-1: host-catalog enforcement is scoped to the CATALOG-REUSE route (the
+// builtin provider id). A custom go.routes.chat name keeps its own
+// api/baseURL and is never validated against the runtime catalog.
+await checkAsync('P1-1: a custom chat route writes host-unknown ids normally (no immediate delete, no refusal)', async () => {
+  const plan = planGoRoutes({
+    keyFingerprint: KEY,
+    entries: [chatEntry('hy4')],
+    currentRoutes: { 'my-go-route': routeState([{ id: 'user-lag', name: 'user-lag' }]) },
+    routes: { chat: 'my-go-route' },
+    ownership: {},
+  })
+  const settings = createMockSettings({ routes: { 'my-go-route': { models: [{ id: 'user-lag' }] } } })
+  const store = createMockStore()
+  const out = await writeGoPlan(plan, deps(settings, store, { hostCatalogIds: ['hy4'] }))
+  assert.deepEqual(out.failedRoutes, [], 'no host-catalog-unknown-models refusal for a non-catalog route')
+  assert.deepEqual(out.writtenRoutes, ['my-go-route'])
+  const models = findSetModels(settings.mutations[0], 'my-go-route')
+  assert.deepEqual(models.map((m) => m.id).sort(), ['hy4', 'user-lag'], 'desired + kept user id both written')
+  assert.equal(out.report.some((e) => e.code === 'deleted'), false, 'no immediate delete on a non-catalog route')
+})
+
+await checkAsync('P1-1: a custom chat route deletion-candidate follows the normal two-round path', async () => {
+  const fields = planGoRouteFields([])
+  const plan = planGoRoutes({
+    keyFingerprint: KEY,
+    entries: [chatEntry('hy4')],
+    currentRoutes: { 'my-go-route': routeState([{ id: 'stale-managed', name: 'stale-managed' }]) },
+    routes: { chat: 'my-go-route' },
+    ownership: { [goOwnershipKey('my-go-route', KEY)]: { routeFields: fields, managed: { 'stale-managed': { hash: profileHash(profile('stale-managed')) } } } },
+  })
+  const settings = createMockSettings({ routes: { 'my-go-route': { models: [{ id: 'stale-managed' }] } } })
+  const store = createMockStore({ [goOwnershipKey('my-go-route', KEY)]: { routeFields: fields, managed: { 'stale-managed': { hash: profileHash(profile('stale-managed')) } } } })
+  const out = await writeGoPlan(plan, deps(settings, store, { hostCatalogIds: ['hy4'] }))
+  assert.deepEqual(out.writtenRoutes, ['my-go-route'])
+  // Round 1 of 2: the candidate is kept (host-unknown immediate removal must
+  // NOT fire on a route that does not reuse the builtin catalog).
+  const models = findSetModels(settings.mutations[0], 'my-go-route')
+  assert.deepEqual(models.map((m) => m.id).sort(), ['hy4', 'stale-managed'], 'candidate kept pending the normal confirmation')
+  assert.ok(out.report.some((e) => e.code === 'deletion-pending' && e.id === 'stale-managed'))
+})
+
 await checkAsync('H2: a failed main-route write defers legacy unsets (skipped main-route-not-ready)', async () => {
   const fields = planGoRouteFields([])
   const legacyModel = profile('legacy-msg')

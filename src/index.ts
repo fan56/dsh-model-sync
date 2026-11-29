@@ -1215,17 +1215,16 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
     // status/rollback never need the official listing: no fetch, no extra I/O.
     const entries = needsEntries ? await resolveMigrateEntries(value, apiKey) : []
     const publicCatalogIds = needsEntries ? await resolvePublicCatalogIds(value, entries) : undefined
-    // 0.12.1: plan/apply need the host runtime catalog (fail-closed without
-    // it); status/rollback are read/restore-only and never resolve it. The
-    // offline-fixture convention (V16) is the FALLBACK here: only when no
-    // GO_HOST_CATALOG_SERVICE seam is injected do the injected official
-    // entries themselves define the catalog — `migrate plan` stays
-    // zero-fetch/offline in fixture harnesses that predate the seam.
-    const hostCatalogIds = needsEntries
-      ? (ctx.get(GO_HOST_CATALOG_SERVICE) !== undefined
-        ? await resolveHostCatalogIds(target)
-        : entries.map((entry) => entry.id))
-      : undefined
+    // 0.12.1 (P0): plan/apply need the host runtime catalog (fail-closed
+    // without it); status/rollback are read/restore-only and never resolve it.
+    // `resolveHostCatalogIds` consults the GO_HOST_CATALOG_SERVICE test seam
+    // and falls through to the REAL host llm adapter
+    // (`llm.discoverModels('llm-pi-ai', { provider: 'opencode-go' })`) when no
+    // seam is injected. There is NO fixture fallback onto the official
+    // entries: a production ctx has no seam, and deriving the catalog from the
+    // listing itself would silently re-open the 0.12.0 fault (writing ids the
+    // running host does not know — incident migrate-go 20261129-114103).
+    const hostCatalogIds = needsEntries ? await resolveHostCatalogIds(target) : undefined
     if (needsEntries && hostCatalogIds === null) {
       throw new Error('host runtime catalog unavailable (host-catalog-unavailable): 宿主 llm 目录不可读 — 为避免写入宿主不认识的模型 id，已拒绝规划/写入（fail-closed）')
     }

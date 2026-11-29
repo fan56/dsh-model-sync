@@ -355,6 +355,22 @@ export function ownWriteRecordUpdate(input: OwnWriteRecordInput): MigrationRecor
   const appliedManagedIds: Record<string, string[]> = { ...(prior.appliedManagedIds ?? {}) }
   if (input.unset === true) delete appliedManagedIds[input.route]
   else appliedManagedIds[input.route] = [...input.managedIds].sort((a, b) => a.localeCompare(b))
+  // P2-②: an EMPTY identity route set means "no verifiable applied identity".
+  // Persisting `appliedIdentityRoutes: []` (+ the constant `sha256('{}')`
+  // identity it hashes to) would make ANY later config — including an
+  // unmigrated legacy-inline one — constant-match and read as `applied`
+  // (migration-gate penetration). Drop the applied-state fields instead: the
+  // record keeps everything else and state detection falls back to the
+  // closed-gate legacy path. `migrationStateOf` carries the matching
+  // read-side guard, so an old record that already carries `[]` cannot
+  // penetrate either.
+  if (identityRoutes.length === 0) {
+    const rest = { ...prior, appliedManagedIds }
+    delete rest.appliedIdentity
+    delete rest.appliedIdentityRoutes
+    delete rest.appliedFingerprint
+    return rest
+  }
   const { identity, appliedFingerprint } = appliedFingerprintFieldsOf(
     sections, { appliedIdentityRoutes: identityRoutes }, appliedManagedIds,
   )
@@ -412,8 +428,15 @@ export function migrationStateOf(
   if (sections === undefined || Object.keys(sections).length === 0) return 'absent'
   const fingerprint = fingerprintSection(sections)
   if (record?.appliedIdentity !== undefined) {
-    return fingerprintGoIdentity(sections, record.appliedIdentityRoutes) === record.appliedIdentity
-      ? 'applied' : 'drifted'
+    // P2-②: an explicit EMPTY appliedIdentityRoutes hashes every config to the
+    // same constant (`sha256('{}')`), so it must never count as a valid
+    // applied identity — treat it as absent and fall through to the legacy
+    // fingerprint comparison (which can only match the truly applied bytes).
+    const identityRoutes = record.appliedIdentityRoutes
+    if (identityRoutes === undefined || identityRoutes.length > 0) {
+      return fingerprintGoIdentity(sections, identityRoutes) === record.appliedIdentity
+        ? 'applied' : 'drifted'
+    }
   }
   // Backward compatibility with the pre-§14.7.4 full-section fingerprint.
   if (record?.appliedFingerprint !== undefined && fingerprint === record.appliedFingerprint) return 'applied'

@@ -323,7 +323,16 @@ export function planGoRoutes(options: GoPlannerOptions): GoPlanResult {
   // (fail-closed; incident migrate-go 20261129-114103: beam-free). The full
   // official entry set stays in `entryById` for mapping/reports; the filtered
   // ids are surfaced as one `needs-host-catalog` info line.
-  const hostSet = options.hostCatalogIds === undefined ? undefined : new Set(options.hostCatalogIds)
+  //
+  // P1-1 scope: that validation exists ONLY for the route that reuses the
+  // builtin catalog — the one NAMED after the catalog provider id
+  // (`go.routes.chat === 'opencode-go'`, the default). A custom go.routes.chat
+  // name keeps its own api/baseURL (it does not reuse any catalog), so the
+  // host never validates its ids against the runtime catalog: the whole
+  // restriction (filter, lag report, kept-host-unknown warnings) is off for it.
+  const hostSet = options.hostCatalogIds === undefined || routes.chat !== HOST_CATALOG_PROVIDER
+    ? undefined
+    : new Set(options.hostCatalogIds)
   const lagIds = hostSet === undefined
     ? []
     : options.entries.map((entry) => entry.id).filter((id) => !hostSet.has(id)).sort((a, b) => a.localeCompare(b))
@@ -557,6 +566,11 @@ export function planGoRoutes(options: GoPlannerOptions): GoPlanResult {
         if (overrideIds.length > 0) userContent.push(`modelOverrides: ${overrideIds.join(', ')}`)
         if (unknownKeys.length > 0) userContent.push(`custom fields: ${unknownKeys.join(', ')}`)
         if (apiKeyEnvUserTouched) userContent.push(`apiKeyEnv: ${liveApiKeyEnv}`)
+        // P3: when pinned ids are the ONLY reason the route stays, say so —
+        // otherwise the keep looks unexplained (the fully-managed unset gates
+        // would have passed without them).
+        const pinnedKept = currentModels.filter((model) => pinned.has(model.id)).map((model) => model.id)
+        if (pinnedKept.length > 0) userContent.push(`pinned: ${pinnedKept.join(', ')}`)
         if (userContent.length > 0) {
           report.push({ level: 'warn', code: 'legacy-route-kept', route, slot, message: `legacy route ${route} holds user content (${userContent.join('; ')}); kept as-is (superseded by the single managed route)` })
         }

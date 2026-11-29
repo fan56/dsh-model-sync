@@ -434,9 +434,13 @@ async function recordOwnWrite(
       })
       return false
     }
-    // Settings + ledger already landed; a failed fingerprint write is healed at
-    // the next round (§14.7.4 fingerprint-healed), never a failed route. O1:
-    // still report it truthfully instead of leaving the record gap silent.
+    // Settings + ledger already landed; a failed fingerprint write is NOT a
+    // failed route. H4: this failure must reach recordOwnWrite (report +
+    // `false`) so the C2 write-ahead journal is KEPT and the next round's
+    // reconciliation re-commits the record — "fingerprint-healed" cannot cover
+    // it (it only fires on an identity match, and this write changed the
+    // identity). O1: still report it truthfully instead of leaving the record
+    // gap silent.
     deps.logger.warn('appliedFingerprint update failed for %s: %s', route, errorText(err))
     report.push({
       level: 'warn',
@@ -774,7 +778,15 @@ export async function writeGoPlan(plan: GoPlanResult, deps: GoWriterDeps): Promi
     // round 1's write-back fails and the counter can never persist (a
     // permanent write-failed loop). Removing it immediately is what restores
     // writability; the id auto-returns when the host upgrades.
-    const hostSet = deps.hostCatalogIds === undefined ? undefined : new Set(deps.hostCatalogIds)
+    //
+    // P1-1 scope: that rejection exists only for the route reusing the builtin
+    // catalog (chat slot + the builtin provider id). A custom go.routes.chat
+    // name keeps its own api/baseURL and is never validated against the
+    // runtime catalog, so its deletions follow the normal two-round path.
+    const enforcesHostCatalog = planned.slot === 'chat' && planned.route === HOST_CATALOG_PROVIDER
+    const hostSet = enforcesHostCatalog && deps.hostCatalogIds !== undefined
+      ? new Set(deps.hostCatalogIds)
+      : undefined
     const missing: Record<string, number> = { ...(prior?.missing ?? {}) }
     const finalModels = [...planned.models]
     for (const candidate of candidates) {
