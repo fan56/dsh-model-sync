@@ -121,7 +121,7 @@ providers:
 
 在任意交互式 UI 里输入 `/model-sync` 即可当场强制跑一轮同步。命令由插件自己注册进共享命令注册表（`@deepseek-ai/dsh-commands`），UI 自动发现。它返回与定时轮相同的报告；同步范围由 `managedRoutes` 决定，裸命令后附带的额外参数会被忽略。没有命令注册服务的宿主会平滑降级——定时刷新与 `modelSync` 服务照常工作。
 
-opencode-go 增加了子命令：`/model-sync go`（或 `status`）跑一整轮 go 同步，`/model-sync adopt go` 带采纳跑同一轮，`/model-sync migrate plan|apply|rollback|status` 是唯一经显式令牌三重门把守的写入路径——`plan` 只读，`apply` 需要 plan hash、6 位确认码与 `--ack-managed`。`eject` 已下线，回退请用 `migrate rollback`。`/opencode-status` 是另一条只读诊断命令，对照官方清单与当前 profile 路由，从不写入 settings 或凭据。
+opencode-go 增加了子命令：`/model-sync go`（或 `status`）跑一整轮 go 同步，`/model-sync adopt go` 带采纳跑同一轮，`/model-sync migrate plan|apply|rollback|status` 是唯一经显式令牌三重门把守的写入路径——`plan` 只读，`apply` 需要 plan hash、6 位确认码与 `--ack-managed`。`eject` 已下线，回退请用 `migrate rollback`。`/opencode-status` 是另一条只读诊断命令，对照官方清单与当前 profile 路由，从不写入 settings 或凭据。desktop/web GUI 客户端只会把自由文本参数回传给声明了 `input` 描述符的命令——`/model-sync` 本版已声明，因此上述子命令在 GUI 里同样可用（hint 仅用于提示，参数解析仍在 handler 内）。
 
 ### 一键迁移：`/model-sync migrate-go`
 

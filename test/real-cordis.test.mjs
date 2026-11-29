@@ -152,6 +152,21 @@ await checkAsync('registers /model-sync immediately when the registry is already
   await root.plugin(plugin, mountConfig())
   const registered = root.get('commands').list().map((entry) => entry?.name ?? entry)
   assert.ok(registered.includes('model-sync'), `/model-sync expected, got: ${JSON.stringify(registered)}`)
+  // GUI regression gate: the REAL registry's normalizeDefinition must accept
+  // the definition's `input` and expose it on the commit-to-UI descriptor —
+  // that descriptor is exactly what dsh-client-ui-commands' matchEnter reads
+  // to decide whether `/model-sync <args>` is a command line or chat text.
+  const descriptor = root.get('commands').list().find((entry) => entry?.name === 'model-sync')
+  assert.ok(descriptor, '/model-sync descriptor present')
+  assert.equal(typeof descriptor.input?.hint, 'string', 'descriptor.input.hint is a string')
+  assert.ok(descriptor.input.hint.trim().length > 0, 'descriptor.input.hint is non-empty')
+  assert.ok(
+    descriptor.input.hint.includes('migrate') && descriptor.input.hint.includes('migrate-go'),
+    `hint names the subcommands, got: ${descriptor.input.hint}`,
+  )
+  assert.equal(descriptor.input.attachments, undefined, 'attachments stay undeclared (refused)')
+  const definition = root.get('commands').find(undefined, 'model-sync')
+  assert.equal(definition.input.hint, descriptor.input.hint, 'definition and descriptor agree')
 })
 
 // ---------------------------------------------------------------------------

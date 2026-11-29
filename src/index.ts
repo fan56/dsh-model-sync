@@ -1508,6 +1508,17 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
       const definition: CommandDefinition = {
         name: 'model-sync',
         description: 'Force one model-list sync round from the pi.dev gateway into settings; go subcommands: go|status (one full opencode-go round), adopt go; migrate plan|apply|rollback|status (explicit consent only); migrate-go (one-shot full migration with file backups + one confirmation)',
+        // GUI clients (@deepseek-ai/dsh-client-ui-commands) only claim the
+        // text after `/model-sync ` as command arguments when the definition
+        // declares `input`; without it matchEnter treats the whole line as a
+        // chat message and the `/` menu can only run the bare command. The
+        // host's parseCommand already hands the raw tail to the handler below
+        // as rawInput, so declaring the hint is all the plugin side needs.
+        // Attachments stay refused (no `attachments: true`) — the handler
+        // has no attachment semantics.
+        input: {
+          hint: 'migrate plan|apply|rollback|status · migrate-go · go|status',
+        },
         handler: async (invocation) => {
           const args = invocation.rawInput.trim().split(/\s+/).filter((part) => part.length > 0)
           const [sub, scope] = args
