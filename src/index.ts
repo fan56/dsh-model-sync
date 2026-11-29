@@ -65,8 +65,11 @@ import {
   type UpstreamProviderAdapter,
 } from './official-adapter.ts'
 import {
+  createDefaultOfficialMigratePromptStore,
   createDefaultOfficialMigrationStore,
+  createOfficialMigratePromptStore,
   createOfficialMigrationStore,
+  type OfficialMigratePromptStore,
   type OfficialMigrationRecord,
   type OfficialMigrationStore,
 } from './official-store.ts'
@@ -80,6 +83,7 @@ import {
   type OfficialSchedulerTimers,
 } from './official-scheduler.ts'
 import {
+  runInteractiveMigratePrompt,
   runOfficialMigrate,
   runOfficialRollback,
   runOfficialStatus,
@@ -291,6 +295,16 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
       return createOfficialMigrationStore(overrides.storeAccessor, effectiveKey, adapterId)
     }
     return createDefaultOfficialMigrationStore(effectiveKey, adapterId, overrides?.modelsStorePath)
+  }
+
+  const promptStoreFor = (keyOverride?: string): OfficialMigratePromptStore | undefined => {
+    const effectiveKey = keyOverride ?? profileKey
+    if (effectiveKey === undefined) return undefined
+    const overrides = pathOverrides()
+    if (overrides?.storeAccessor !== undefined) {
+      return createOfficialMigratePromptStore(overrides.storeAccessor, effectiveKey)
+    }
+    return createDefaultOfficialMigratePromptStore(effectiveKey, overrides?.modelsStorePath)
   }
 
   // -----------------------------------------------------------------------
@@ -738,8 +752,38 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
           const tokens = invocation.rawInput.trim().split(/\s+/).filter((t) => t.length > 0)
           if (tokens.length === 0) {
             try {
+              const promptLines: string[] = []
+              if (config.writeMode.get() === 'settings') {
+                const effectiveKey = resolveProfileKey(cmdCtx) ?? profileKey
+                const ask = (() => {
+                  try {
+                    return cmdCtx.get('userQuestions') as AskServiceShape | undefined
+                  } catch {
+                    return undefined
+                  }
+                })()
+                const promptResult = await runInteractiveMigratePrompt({
+                  profileKey: effectiveKey,
+                  settings: settingsForWriteFrom(cmdCtx),
+                  ask,
+                  adapters: listOfficialAdapters(),
+                  configFor: (adapter) => readOfficialAdapterConfig(config, adapter),
+                  migrationStoreFor: (adapterId) => migrationStoreFor(adapterId, effectiveKey),
+                  promptStore: promptStoreFor(effectiveKey),
+                  migrateOne: (adapter) => runOfficialMigrate(buildMigrateDeps(cmdCtx, adapter), {
+                    skipConfirm: true,
+                    agent: invocation.agent,
+                    signal: invocation.signal,
+                  }),
+                  agent: invocation.agent,
+                  signal: invocation.signal,
+                  now: pathOverrides()?.now,
+                })
+                promptLines.push(...promptResult.lines)
+              }
               const report = await syncNow(true)
-              return { kind: 'success', text: report } satisfies CommandResult
+              const combined = [...promptLines, report].filter((line) => line.length > 0).join('\n')
+              return { kind: 'success', text: combined } satisfies CommandResult
             } catch (error) {
               const message = error instanceof Error ? error.message : String(error)
               return { kind: 'error', text: `model-sync failed: ${message}` } satisfies CommandResult

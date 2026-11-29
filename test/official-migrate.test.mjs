@@ -5,9 +5,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadModelsStore, resetModelsStoreCache } from '../lib/remote-catalog.js'
 import { opencodeGoAdapter } from '../lib/opencode-go-adapter.js'
-import { createOfficialMigrationStore } from '../lib/official-store.js'
+import { zaiCodingCnAdapter, ZAI_CODING_CN_MODELS_URL } from '../lib/zai-adapter.js'
+import {
+  createOfficialMigratePromptStore,
+  createOfficialMigrationStore,
+} from '../lib/official-store.js'
 import {
   createDefaultPatchIo,
+  runInteractiveMigratePrompt,
   runOfficialMigrate,
   runOfficialRollback,
   runOfficialStatus,
@@ -374,6 +379,185 @@ test('ambiguous userQuestions answer (both labels selected) cancels with zero wr
     assert.equal(res.kind, 'error')
     assert.match(res.text, /ambiguous/i)
     assert.equal(readFileSync(patchPath, 'utf8'), beforePatch)
+  } finally {
+    resetModelsStoreCache()
+    rmSync(ws.root, { recursive: true, force: true })
+  }
+})
+
+test('runInteractiveMigratePrompt persists No decision and never asks again on subsequent /model-sync', async () => {
+  const ws = setupScratchWorkspace()
+  try {
+    const patchPath = join(ws.desktopDir, 'cordis.patch.yml')
+    const beforePatch = readFileSync(patchPath, 'utf8')
+    const settings = createFilePatchSettingsService(createDefaultPatchIo(patchPath))
+    const storeAccessor = loadModelsStore(ws.storePath)
+    const promptStore = createOfficialMigratePromptStore(storeAccessor, 'desktop')
+    const askRequests = []
+
+    const ask = {
+      async ask(req) {
+        askRequests.push(req)
+        assert.equal('agent' in req, false, 'must not pass undefined agent key')
+        assert.equal('signal' in req, false, 'must not pass undefined signal key')
+        assert.equal(typeof req.questions[0].id, 'string')
+        assert.ok(req.questions[0].id.length > 0)
+        const noLabel = req.questions[0].options[1].label
+        return { answers: [{ id: req.questions[0].id, selected: [noLabel] }] }
+      },
+    }
+
+    const opts = {
+      profileKey: 'desktop',
+      settings,
+      ask,
+      adapters: [opencodeGoAdapter, zaiCodingCnAdapter],
+      configFor: (a) => a.id === 'opencode-go'
+        ? baseConfig
+        : { intervalMinutes: 60, modelsUrl: ZAI_CODING_CN_MODELS_URL, sessionHeader: 'auto', routes: { chat: 'zai-coding-cn-chat' } },
+      migrationStoreFor: (id) => createOfficialMigrationStore(storeAccessor, 'desktop', id),
+      promptStore,
+      migrateOne: async () => { throw new Error('must not migrate when user answered No') },
+      now: () => 1_700_000_000_123,
+    }
+
+    const first = await runInteractiveMigratePrompt(opts)
+    assert.equal(first.prompted, true)
+    assert.deepEqual(first.migratedAdapterIds, [])
+    assert.deepEqual(first.declinedAdapterIds.sort(), ['opencode-go', 'zai-coding-cn'])
+    assert.equal(askRequests.length, 1)
+    assert.equal(readFileSync(patchPath, 'utf8'), beforePatch)
+
+    const saved = await promptStore.read()
+    assert.equal(saved.declinedAdapters['opencode-go'].reason, 'user-declined')
+    assert.equal(saved.declinedAdapters['zai-coding-cn'].reason, 'user-declined')
+
+    // Second invocation must NOT ask again
+    const second = await runInteractiveMigratePrompt(opts)
+    assert.equal(second.prompted, false)
+    assert.equal(askRequests.length, 1)
+  } finally {
+    resetModelsStoreCache()
+    rmSync(ws.root, { recursive: true, force: true })
+  }
+})
+
+test('runInteractiveMigratePrompt Yes -> multiSelect migrates checked providers without double confirm and marks unchecked declined', async () => {
+  const ws = setupScratchWorkspace()
+  try {
+    const patchPath = join(ws.desktopDir, 'cordis.patch.yml')
+    const settings = createFilePatchSettingsService(createDefaultPatchIo(patchPath))
+    const storeAccessor = loadModelsStore(ws.storePath)
+    const promptStore = createOfficialMigratePromptStore(storeAccessor, 'desktop')
+    const askRequests = []
+
+    const ask = {
+      async ask(req) {
+        askRequests.push(req)
+        const q = req.questions[0]
+        if (q.id === 'official-migrate-prompt-consent') {
+          assert.equal(q.multiSelect, false)
+          return { answers: [{ id: q.id, selected: [q.options[0].label] }] }
+        }
+        assert.equal(q.id, 'official-migrate-prompt-select')
+        assert.equal(q.multiSelect, true)
+        return { answers: [{ id: q.id, selected: ['zai-coding-cn'] }] }
+      },
+    }
+
+    const res = await runInteractiveMigratePrompt({
+      profileKey: 'desktop',
+      settings,
+      ask,
+      adapters: [opencodeGoAdapter, zaiCodingCnAdapter],
+      configFor: (a) => a.id === 'opencode-go'
+        ? baseConfig
+        : { intervalMinutes: 60, modelsUrl: ZAI_CODING_CN_MODELS_URL, sessionHeader: 'auto', routes: { chat: 'zai-coding-cn-chat' } },
+      migrationStoreFor: (id) => createOfficialMigrationStore(storeAccessor, 'desktop', id),
+      promptStore,
+      migrateOne: (adapter) => runOfficialMigrate({
+        adapter,
+        config: { intervalMinutes: 60, modelsUrl: ZAI_CODING_CN_MODELS_URL, sessionHeader: 'auto', routes: { chat: 'zai-coding-cn-chat' } },
+        home: ws.home,
+        modelsStorePath: ws.storePath,
+        profilesDir: ws.profilesDir,
+        currentProfile: { key: 'desktop', dir: ws.desktopDir },
+        currentSettings: settings,
+        credentialCtx: makeCredCtx({ ZAI_CODING_CN_API_KEY: 'sk-zai-test' }),
+        logger: noopLogger,
+        loadPiAiModelHints: () => ({}),
+        fetchImpl: async () => ({
+          status: 200,
+          json: async () => ({ object: 'list', data: [{ id: 'glm-5.4' }] }),
+        }),
+        resolveAsk: () => { throw new Error('must not ask confirmation a third time') },
+        storeAccessor,
+      }, { skipConfirm: true }),
+      now: () => 1_700_000_000_456,
+    })
+
+    assert.equal(res.prompted, true)
+    assert.deepEqual(res.migratedAdapterIds, ['zai-coding-cn'])
+    assert.deepEqual(res.declinedAdapterIds, ['opencode-go'])
+    assert.equal(askRequests.length, 2, 'consent + checklist only, no third confirmation')
+
+    const llm = settings.describe().find((d) => d.ns === 'llm-pi-ai').user.providers
+    assert.equal(llm['zai-coding-cn'], undefined, 'zai-coding-cn deleted')
+    assert.ok(llm['zai-coding-cn-chat'], 'zai-coding-cn-chat created')
+    assert.ok(llm['opencode-go'], 'unchecked opencode-go left intact')
+
+    // Subsequent prompt asks nothing because zai-coding-cn is migrated and opencode-go was unchecked
+    const second = await runInteractiveMigratePrompt({
+      profileKey: 'desktop',
+      settings,
+      ask,
+      adapters: [opencodeGoAdapter, zaiCodingCnAdapter],
+      configFor: () => baseConfig,
+      migrationStoreFor: (id) => createOfficialMigrationStore(storeAccessor, 'desktop', id),
+      promptStore,
+      migrateOne: async () => { throw new Error('unreachable') },
+    })
+    assert.equal(second.prompted, false)
+    assert.equal(askRequests.length, 2)
+  } finally {
+    resetModelsStoreCache()
+    rmSync(ws.root, { recursive: true, force: true })
+  }
+})
+
+test('runInteractiveMigratePrompt does not record decline when ask throws or userQuestions absent', async () => {
+  const ws = setupScratchWorkspace()
+  try {
+    const patchPath = join(ws.desktopDir, 'cordis.patch.yml')
+    const settings = createFilePatchSettingsService(createDefaultPatchIo(patchPath))
+    const storeAccessor = loadModelsStore(ws.storePath)
+    const promptStore = createOfficialMigratePromptStore(storeAccessor, 'desktop')
+
+    const noChannel = await runInteractiveMigratePrompt({
+      profileKey: 'desktop',
+      settings,
+      ask: undefined,
+      adapters: [opencodeGoAdapter],
+      configFor: () => baseConfig,
+      migrationStoreFor: (id) => createOfficialMigrationStore(storeAccessor, 'desktop', id),
+      promptStore,
+      migrateOne: async () => { throw new Error('unreachable') },
+    })
+    assert.equal(noChannel.prompted, false)
+
+    const dismissed = await runInteractiveMigratePrompt({
+      profileKey: 'desktop',
+      settings,
+      ask: { async ask() { throw new Error('ASK_CANCELLED') } },
+      adapters: [opencodeGoAdapter],
+      configFor: () => baseConfig,
+      migrationStoreFor: (id) => createOfficialMigrationStore(storeAccessor, 'desktop', id),
+      promptStore,
+      migrateOne: async () => { throw new Error('unreachable') },
+    })
+    assert.equal(dismissed.prompted, true)
+    assert.deepEqual(dismissed.declinedAdapterIds, [])
+    assert.deepEqual((await promptStore.read()).declinedAdapters, {})
   } finally {
     resetModelsStoreCache()
     rmSync(ws.root, { recursive: true, force: true })

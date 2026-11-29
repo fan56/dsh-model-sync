@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-11-29
+
+### Added
+
+- **Interactive Migration Prompt on bare `/model-sync`.** Running `/model-sync` without arguments now checks whether any supported Official Sync providers (`opencode-go`, `zai-coding-cn`, `zai`) are still configured as Builtin Providers and have neither been migrated nor declined on the current profile:
+  - Asks Yes/No via `ctx.userQuestions`:
+    - Choosing **No** persists the preference per `(profileKey, adapterId)` in `~/.dsh/models-store.json` (`<profile>#official-migrate-prompt`) so subsequent bare `/model-sync` runs proceed straight to syncing without prompting again.
+    - Choosing **Yes** displays a multi-select checklist (`multiSelect: true`) of unmigrated supported providers, automatically migrates all checked providers (`skipConfirm: true`, zero double confirmation), marks unchecked providers as declined for future prompts, and continues the `/model-sync` pass (which automatically skips the newly migrated providers).
+  - Non-interactive hosts, dismissed prompts (`ASK_CANCELLED`), and background auto-sync timers never record declines and continue syncing unaffected.
+
 ## [0.14.0] - 2026-11-29
 
 ### Added
