@@ -56,18 +56,28 @@ export interface AskQuestionOption {
   description?: string
 }
 
+export interface AskQuestionItem {
+  id: string
+  question: string
+  detail?: string
+  header?: string
+  options?: AskQuestionOption[]
+  multiSelect?: boolean
+}
+
+export interface AskAnswerItem {
+  id: string
+  selected?: string[]
+  custom?: string
+}
+
 export interface AskServiceShape {
   ask(request: {
-    questions: Array<{
-      question: string
-      header?: string
-      options: AskQuestionOption[]
-      multiSelect?: boolean
-    }>
+    questions: AskQuestionItem[]
     agent?: unknown
     signal?: AbortSignal
   }): Promise<{
-    answers: Array<{ answers: string[] }>
+    answers?: AskAnswerItem[]
   }>
 }
 
@@ -274,6 +284,7 @@ function planDefaultModelRewrite(
 
 async function askSingleConfirmation(
   ask: AskServiceShape | undefined,
+  questionId: string,
   question: string,
   header: string,
   confirmLabel: string,
@@ -291,6 +302,7 @@ async function askSingleConfirmation(
   try {
     response = await ask.ask({
       questions: [{
+        id: questionId,
         question,
         header,
         options: [
@@ -299,16 +311,25 @@ async function askSingleConfirmation(
         ],
         multiSelect: false,
       }],
-      agent: invocation?.agent,
-      signal: invocation?.signal,
+      ...(invocation?.agent === undefined ? {} : { agent: invocation.agent }),
+      ...(invocation?.signal === undefined ? {} : { signal: invocation.signal }),
     })
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     return { confirmed: false, error: `Confirmation failed (${msg}); no settings were changed.` }
   }
-  const answers = response?.answers?.[0]?.answers ?? []
-  if (answers.length === 1 && answers[0] === confirmLabel) {
+  if (invocation?.signal?.aborted === true) {
+    return { confirmed: false, error: 'Cancelled (signal aborted); no settings were changed.' }
+  }
+  const answer = (response?.answers ?? []).find((item) => item.id === questionId)
+  const selected = answer?.selected ?? []
+  const choseConfirm = selected.includes(confirmLabel)
+  const choseCancel = selected.includes(LABEL_CANCEL)
+  if (choseConfirm && !choseCancel) {
     return { confirmed: true }
+  }
+  if (choseConfirm && choseCancel) {
+    return { confirmed: false, error: 'Confirmation answer was ambiguous; no settings were changed.' }
   }
   return { confirmed: false, error: 'Cancelled by user; no settings were changed.' }
 }
@@ -568,6 +589,7 @@ export async function runOfficialMigrate(
   const ask = deps.resolveAsk?.()
   const consent = await askSingleConfirmation(
     ask,
+    'official-migrate-confirm',
     previewLines.join('\n'),
     `迁移 ${deps.adapter.displayName}`,
     LABEL_MIGRATE,
@@ -706,6 +728,7 @@ export async function runOfficialRollback(
 
   const consent = await askSingleConfirmation(
     deps.resolveAsk?.(),
+    'official-rollback-confirm',
     previewLines.join('\n'),
     `回退 ${deps.adapter.displayName}`,
     LABEL_ROLLBACK,

@@ -1,6 +1,6 @@
 {
   "name": "@aiwayds/dsh-model-sync",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "description": "dsh plugin: sync pi.dev Builtin Providers and detach supported Official Sync vendors (OpenCode Go) into per-protocol Managed Custom Providers",
   "type": "module",
   "main": "lib/index.js",
