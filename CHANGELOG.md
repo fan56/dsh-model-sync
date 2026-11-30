@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- **Multimodal input fallback for models missing from host `pi-ai` metadata.** Newly listed official models without a `pi-ai` hint (e.g. Z.AI `glm-5.4`, which the official `/models` endpoint lists but the host catalog has not yet picked up) were emitted as text-only. Both builtin-only catalog emission (`getBuiltinOnlyEntries`) and Z.AI Official Sync mapping (`mapZaiRecordToCustomProfile`) now fall back to `input: ['text', 'image']` when no hinted input exists, completing the agreed unknown-model defaults (`1M` context / `128k` maxTokens / `off|low|high|max` think levels / text+image input). Explicit pi-ai-hinted inputs are still preserved non-destructively.
+- **Multimodal input fallback for models missing from host `pi-ai` metadata.** Newly listed official models without a `pi-ai` hint (e.g. Z.AI `glm-5.4`, which the official `/models` endpoint lists but the host catalog has not yet picked up) were emitted as text-only. All three unknown-model emission paths — builtin-only catalog emission (`getBuiltinOnlyEntries`), Z.AI Official Sync mapping (`mapZaiRecordToCustomProfile`), and provider-native listing union (`mergeProviderNativeEntries`) — now fall back to `input: ['text', 'image']` when no hinted input exists, completing the agreed unknown-model defaults (`1M` context / `128k` maxTokens / `off|low|high|max` think levels / text+image input). Explicit pi-ai-hinted inputs are still preserved non-destructively.
 
 ## [0.16.1] - 2026-11-29
 

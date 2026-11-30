@@ -286,6 +286,25 @@ function piDevEntry(id, extra = {}) {
   }
 }
 
+check('merge: native-only ids carry the multimodal input fallback, explicit pi.dev input wins', () => {
+  for (const route of ['zai-coding-cn', 'moonshotai-cn']) {
+    const known = piDevEntry('known-text-only', { provider: route, input: ['text'] })
+    const merged = mergeProviderNativeEntries(
+      [known],
+      { ids: ['known-text-only', 'brand-new-1', 'brand-new-2'], contextById: new Map() },
+      route,
+      'openai-completions',
+    )
+    for (const added of merged.addedIds.map((id) => merged.entries.find((e) => e.id === id))) {
+      assert.deepEqual(added.input, ['text', 'image'],
+        `${added.id} on ${route} falls back to text+image input`)
+    }
+    // Non-destructive: a pi.dev entry with an explicit input keeps its own.
+    assert.deepEqual(merged.entries[0].input, ['text'], `explicit input on ${route} preserved`)
+    assert.equal(merged.entries[0], known, `pi.dev entry on ${route} is copied by identity`)
+  }
+})
+
 check('merge: additions only — native-only id appended, known id keeps pi.dev metadata', () => {
   const piDev = [piDevEntry('glm-5.3', { contextWindow: 131072 })]
   const merged = mergeProviderNativeEntries(
@@ -300,9 +319,11 @@ check('merge: additions only — native-only id appended, known id keeps pi.dev 
   assert.equal(merged.entries[0], piDev[0])
   assert.equal(merged.entries[0].name, 'Pi.dev glm-5.3')
   assert.equal(merged.entries[0].contextWindow, 131072)
-  // The synthesized entry carries no capacities it does not know.
+  // The synthesized entry declares the agreed fallback input and invents no
+  // other capacities it cannot know.
   const added = merged.entries[1]
   assert.equal(added.id, 'glm-5.3-flashx')
+  assert.deepEqual(added.input, ['text', 'image'])
   assert.equal(added.contextWindow, undefined)
   assert.equal(added.maxTokens, undefined)
   assert.equal(added.api, 'openai-completions')
