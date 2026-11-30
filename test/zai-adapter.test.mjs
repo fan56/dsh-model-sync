@@ -13,6 +13,7 @@ import {
   ZAI_ROUTE_COMPAT,
   buildZaiReasoningEfforts,
   deriveZaiBaseUrl,
+  mapZaiRecordToCustomProfile,
   parseZaiModelsPayload,
   zaiAdapter,
   zaiCodingCnAdapter,
@@ -212,6 +213,19 @@ test('buildZaiReasoningEfforts never emits null for non-off levels and falls bac
   )
 })
 
+test('mapZaiRecordToCustomProfile falls back to multimodal input when no pi-ai hint supplies one', () => {
+  // New official ids (e.g. glm-5.4) have no pi-ai hint at all.
+  assert.deepEqual(mapZaiRecordToCustomProfile({ id: 'glm-5.4' }).input, ['text', 'image'])
+  // A hint without input, or with an empty input list, is no better than none.
+  assert.deepEqual(mapZaiRecordToCustomProfile({ id: 'glm-5.5' }, { id: 'glm-5.5' }).input, ['text', 'image'])
+  assert.deepEqual(mapZaiRecordToCustomProfile({ id: 'glm-5.6' }, { id: 'glm-5.6', input: [] }).input, ['text', 'image'])
+  // An explicit hinted input still wins (no destructive enrichment).
+  assert.deepEqual(
+    mapZaiRecordToCustomProfile({ id: 'glm-5.2' }, { id: 'glm-5.2', input: ['text'] }).input,
+    ['text'],
+  )
+})
+
 test('zaiCodingCnAdapter preserves 100% official models with pi-ai enrichment + sibling fallback and minimal new models', async () => {
   const zaiCnJson = parsePiAiProviderDataJson({
     'openai-completions': {
@@ -324,19 +338,22 @@ test('zaiCodingCnAdapter preserves 100% official models with pi-ai enrichment + 
   assert.deepEqual(provider.compat, ZAI_ROUTE_COMPAT)
   assert.equal(provider.headers, undefined)
 
-  // Unknown official models always get default low/high/max think levels; glm-5.2+ also enables supportsReasoningEffort
+  // Unknown official models always get default low/high/max think levels and a text+image input fallback; glm-5.2+ also enables supportsReasoningEffort
   assert.deepEqual(provider.models.find((m) => m.id === 'glm-5.4'), {
     id: 'glm-5.4',
+    input: ['text', 'image'],
     reasoningEfforts: { off: null, low: 'low', high: 'high', max: 'max' },
     compat: { supportsReasoningEffort: true },
   })
   assert.deepEqual(provider.models.find((m) => m.id === 'glm-5.3-flashx'), {
     id: 'glm-5.3-flashx',
+    input: ['text', 'image'],
     reasoningEfforts: { off: null, low: 'low', high: 'high', max: 'max' },
     compat: { supportsReasoningEffort: true },
   })
   assert.deepEqual(provider.models.find((m) => m.id === 'glm-4.6'), {
     id: 'glm-4.6',
+    input: ['text', 'image'],
     reasoningEfforts: { off: null, low: 'low', high: 'high', max: 'max' },
   })
 

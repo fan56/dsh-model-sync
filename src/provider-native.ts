@@ -257,6 +257,9 @@ export interface MergedNativeResult {
  * the entry can survive translate's base-less gate; routes with no resolvable
  * api (unknown route, mixed-protocol gateway) skip synthesis wholesale with a
  * `skippedReason` instead of emitting entries the runtime would reject.
+ * With no hinted capacities of its own, a synthesized entry still declares the
+ * agreed unknown-model input fallback (`['text', 'image']`); pi.dev entries
+ * already in the list keep their explicit input untouched.
  */
 export function mergeProviderNativeEntries(
   piDevEntries: readonly RemoteCatalogEntry[],
@@ -285,7 +288,7 @@ export function mergeProviderNativeEntries(
       provider: route,
       baseUrl: '',
       reasoning: false,
-      input: ['text'],
+      input: ['text', 'image'],
       ...(context !== undefined ? { contextWindow: context } : {}),
     })
     addedIds.push(id)
