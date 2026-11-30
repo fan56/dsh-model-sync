@@ -962,7 +962,7 @@ export function getBuiltinOnlyEntries(
       provider: route,
       baseUrl: '',
       reasoning: false,
-      input: ['text'] as string[],
+      input: ['text', 'image'] as string[],
     }))
 }
 

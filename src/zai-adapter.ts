@@ -13,7 +13,7 @@
  *   `reasoningEfforts`, and whitelisted `compat` overrides.
  * - Unknown / brand-new models emit minimal entries (`{ id }` + optional
  *   listing-stated `contextWindow`), inheriting route-level `compat` and
- *   host defaults (`1M` / `128k` / `['text']`).
+ *   host defaults (`1M` / `128k` / `['text', 'image']`).
  * - Withheld compat fields (especially `zaiToolStream`) are never written.
  *
  * @module dsh-model-sync/zai-adapter
@@ -339,8 +339,12 @@ export function mapZaiRecordToCustomProfile(
     profile.maxTokens = hint.maxTokens
   }
 
+  // Unknown models (no hint or hint without input) fall back to multimodal,
+  // matching the agreed defaults (1M / 128k / low|high|max / text+image).
   if (hint?.input !== undefined && hint.input.length > 0) {
     profile.input = [...hint.input]
+  } else {
+    profile.input = ['text', 'image']
   }
 
   profile.reasoningEfforts = buildZaiReasoningEfforts(hint)

@@ -880,6 +880,17 @@ check('deprecated 0.1.7: keepBuiltinOnly emission skips retired ids unless opted
   assert.ok(withPiDev.some(e => e.id === 'deepseek-v4-flash'), 'opt-in still applies alongside')
 })
 
+check('builtin-only emission: unknown ids carry the multimodal input fallback', () => {
+  for (const route of ['opencode-go', 'zai-coding-cn']) {
+    const entries = getBuiltinOnlyEntries(route, [], BUILTIN_CATALOG_SNAPSHOT[route])
+    assert.ok(entries.length > 0, `${route} emits builtin-only entries`)
+    for (const entry of entries) {
+      assert.deepEqual(entry.input, ['text', 'image'],
+        `${entry.id} on ${route} falls back to text+image input`)
+    }
+  }
+})
+
 // ---------------------------------------------------------------------------
 // 0.2.0 snapshot deprecation: pi-ai 0.85.1 -> 0.87.1 removed ids from the
 // routes we snapshot (opencode-go: omen-alpha; zai-coding-cn: glm-4.7,
