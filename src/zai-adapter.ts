@@ -39,7 +39,7 @@ export const ZAI_CODING_CN_MODELS_URL = 'https://open.bigmodel.cn/api/coding/paa
 export const ZAI_CODING_CN_DEFAULT_BASE_URL = 'https://open.bigmodel.cn/api/coding/paas/v4'
 export const ZAI_MODELS_URL = 'https://api.z.ai/api/coding/paas/v4/models'
 export const ZAI_DEFAULT_BASE_URL = 'https://api.z.ai/api/coding/paas/v4'
-export const ZAI_USER_AGENT = 'dsh-model-sync/0.16.1'
+export const ZAI_USER_AGENT = 'dsh-model-sync/0.16.2'
 
 export const DEFAULT_ZAI_FALLBACK_REASONING_EFFORTS: Readonly<Record<string, string | null>> = {
   off: null,
