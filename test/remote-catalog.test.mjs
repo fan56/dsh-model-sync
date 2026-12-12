@@ -1334,6 +1334,164 @@ await checkAsync('default path unchanged: unconfigured fetch targets https://pi.
 })
 
 // ---------------------------------------------------------------------------
+// PR#22 P1 fix — invalid (scheme-less / garbage) base URLs must degrade inside
+// resolveRemoteCatalogBaseUrl instead of throwing synchronously at the
+// fetchRemoteCatalog `new URL(...)` call (which sits outside its try block and
+// would abort the whole sync round, bypassing the per-route "keeping
+// last-good" degradation).
+// ---------------------------------------------------------------------------
+
+// Pure resolution: a scheme-less host:port (the natural typo) is treated as
+// unset and falls through the env > config > default order — never throws.
+check('resolveRemoteCatalogBaseUrl: scheme-less value (localhost:3000) is treated as unset', () => {
+  delete process.env[REMOTE_CATALOG_BASE_URL_ENV]
+  assert.equal(resolveRemoteCatalogBaseUrl('localhost:3000'), REMOTE_CATALOG_BASE_URL, 'scheme-less config falls to the default')
+  assert.equal(resolveRemoteCatalogBaseUrl('127.0.0.1:9'), REMOTE_CATALOG_BASE_URL, 'bare host:port config falls to the default')
+  assert.equal(resolveRemoteCatalogBaseUrl('pi.dev'), REMOTE_CATALOG_BASE_URL, 'bare host config falls to the default')
+})
+
+check('resolveRemoteCatalogBaseUrl: garbage config value is treated as unset', () => {
+  delete process.env[REMOTE_CATALOG_BASE_URL_ENV]
+  assert.equal(resolveRemoteCatalogBaseUrl('::::not-a-url::::'), REMOTE_CATALOG_BASE_URL)
+  assert.equal(resolveRemoteCatalogBaseUrl('not a url @@'), REMOTE_CATALOG_BASE_URL)
+  assert.equal(resolveRemoteCatalogBaseUrl('http://'), REMOTE_CATALOG_BASE_URL)
+})
+
+check('resolveRemoteCatalogBaseUrl: invalid env degrades to the next tier (valid config wins)', () => {
+  process.env[REMOTE_CATALOG_BASE_URL_ENV] = 'localhost:3000'
+  try {
+    assert.equal(resolveRemoteCatalogBaseUrl('http://127.0.0.1:4'), 'http://127.0.0.1:4', 'scheme-less env falls through to config')
+    process.env[REMOTE_CATALOG_BASE_URL_ENV] = '::::garbage::::'
+    assert.equal(resolveRemoteCatalogBaseUrl('http://127.0.0.1:5'), 'http://127.0.0.1:5', 'garbage env falls through to config')
+  } finally {
+    delete process.env[REMOTE_CATALOG_BASE_URL_ENV]
+  }
+})
+
+check('resolveRemoteCatalogBaseUrl: invalid env AND invalid config degrade to the default', () => {
+  process.env[REMOTE_CATALOG_BASE_URL_ENV] = 'localhost:3000'
+  try {
+    assert.equal(resolveRemoteCatalogBaseUrl('::::not-a-url::::'), REMOTE_CATALOG_BASE_URL)
+    assert.equal(resolveRemoteCatalogBaseUrl(undefined), REMOTE_CATALOG_BASE_URL)
+  } finally {
+    delete process.env[REMOTE_CATALOG_BASE_URL_ENV]
+  }
+})
+
+check('resolveRemoteCatalogBaseUrl: valid http/https values still pass through byte-identically', () => {
+  delete process.env[REMOTE_CATALOG_BASE_URL_ENV]
+  assert.equal(resolveRemoteCatalogBaseUrl('http://127.0.0.1:6'), 'http://127.0.0.1:6')
+  assert.equal(resolveRemoteCatalogBaseUrl('https://mirror.example.com/'), 'https://mirror.example.com/')
+  process.env[REMOTE_CATALOG_BASE_URL_ENV] = 'http://127.0.0.1:7'
+  try {
+    assert.equal(resolveRemoteCatalogBaseUrl('https://ignored.example.com'), 'http://127.0.0.1:7')
+  } finally {
+    delete process.env[REMOTE_CATALOG_BASE_URL_ENV]
+  }
+})
+
+/** Swap globalThis.fetch for a recorder that answers with a valid catalog
+ *  body. Returns { calledUrls, restore } — restore() MUST run in finally. */
+function stubFetchWithCatalogBody() {
+  const calledUrls = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (input) => {
+    calledUrls.push(String(input))
+    return new Response(JSON.stringify([{ id: 'degraded-model', name: 'Degraded M', api: 'openai-completions' }]), {
+      status: 200,
+      headers: { 'content-type': 'application/json', etag: '"degraded-etag"' },
+    })
+  }
+  return { calledUrls, restore: () => { globalThis.fetch = origFetch } }
+}
+
+// End-to-end P1 regression: the exact scenario from the finding —
+// DSH_CATALOG_BASE_URL=localhost:3000 (scheme-less) must NOT throw out of
+// fetchRemoteCatalog; the round completes and the request lands on the
+// degraded default source (https://pi.dev), proven offline via the fetch mock.
+await checkAsync('scheme-less env DSH_CATALOG_BASE_URL=localhost:3000 degrades to the default source, round completes', async () => {
+  const { dir, storePath } = await createTmpStorePath()
+  const { calledUrls, restore } = stubFetchWithCatalogBody()
+  try {
+    await withEnv('localhost:3000', async () => {
+      resetModelsStoreCache()
+      const store = loadModelsStore(storePath)
+      const result = await fetchRemoteCatalog('p1-route', 5000, store)
+      // Request hit the degraded default source, with the pi.dev-shaped path.
+      assert.equal(calledUrls.length, 1, 'exactly one catalog request was made')
+      const hit = new URL(calledUrls[0])
+      assert.equal(hit.origin, 'https://pi.dev', 'request targeted the degraded default source')
+      assert.equal(hit.pathname, '/api/models/providers/p1-route')
+      // The whole round completed: parsed entries + provider stamping + write-back.
+      assert.equal(result.fromCache, false)
+      assert.equal(result.error, undefined, 'no error reported')
+      assert.equal(result.entries.length, 1)
+      assert.equal(result.entries[0].id, 'degraded-model')
+      assert.equal(result.entries[0].provider, 'p1-route')
+      const storedAfter = await store.read('p1-route')
+      assert.ok(storedAfter, 'entry persisted')
+      assert.equal(storedAfter.models[0].id, 'degraded-model')
+      assert.equal(storedAfter.etag, '"degraded-etag"')
+    })
+  } finally {
+    restore()
+    await rm(dir, { recursive: true, force: true })
+    resetModelsStoreCache()
+  }
+})
+
+// Same leg through the config path (options.baseUrl): scheme-less and pure
+// garbage values must both degrade to the default source with the round
+// completing and no exception escaping.
+await checkAsync('scheme-less options.baseUrl (localhost:3000) degrades to the default source, round completes', async () => {
+  const { dir, storePath } = await createTmpStorePath()
+  const { calledUrls, restore } = stubFetchWithCatalogBody()
+  try {
+    await withEnv(undefined, async () => {
+      resetModelsStoreCache()
+      const store = loadModelsStore(storePath)
+      const result = await fetchRemoteCatalog('p1-cfg-route', 5000, store, { baseUrl: 'localhost:3000' })
+      assert.equal(calledUrls.length, 1)
+      const hit = new URL(calledUrls[0])
+      assert.equal(hit.origin, 'https://pi.dev', 'request targeted the degraded default source')
+      assert.equal(hit.pathname, '/api/models/providers/p1-cfg-route')
+      assert.equal(result.error, undefined)
+      assert.equal(result.entries.length, 1)
+      assert.equal(result.entries[0].id, 'degraded-model')
+      assert.ok(await store.read('p1-cfg-route'), 'entry persisted')
+    })
+  } finally {
+    restore()
+    await rm(dir, { recursive: true, force: true })
+    resetModelsStoreCache()
+  }
+})
+
+await checkAsync('garbage options.baseUrl (::::not-a-url::::) degrades to the default source, round completes', async () => {
+  const { dir, storePath } = await createTmpStorePath()
+  const { calledUrls, restore } = stubFetchWithCatalogBody()
+  try {
+    await withEnv(undefined, async () => {
+      resetModelsStoreCache()
+      const store = loadModelsStore(storePath)
+      const result = await fetchRemoteCatalog('p1-garbage-route', 5000, store, { baseUrl: '::::not-a-url::::' })
+      assert.equal(calledUrls.length, 1)
+      const hit = new URL(calledUrls[0])
+      assert.equal(hit.origin, 'https://pi.dev', 'request targeted the degraded default source')
+      assert.equal(hit.pathname, '/api/models/providers/p1-garbage-route')
+      assert.equal(result.error, undefined)
+      assert.equal(result.entries.length, 1)
+      assert.equal(result.entries[0].id, 'degraded-model')
+      assert.ok(await store.read('p1-garbage-route'), 'entry persisted')
+    })
+  } finally {
+    restore()
+    await rm(dir, { recursive: true, force: true })
+    resetModelsStoreCache()
+  }
+})
+
+// ---------------------------------------------------------------------------
 // Summary
 // ---------------------------------------------------------------------------
 if (failed > 0) {

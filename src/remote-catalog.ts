@@ -33,18 +33,42 @@ export const REMOTE_CATALOG_BASE_URL = 'https://pi.dev'
 export const REMOTE_CATALOG_BASE_URL_ENV = 'DSH_CATALOG_BASE_URL'
 
 /**
+ * A configured base URL is usable only when it parses as an absolute URL with
+ * an explicit http/https scheme. A scheme-less value like `localhost:3000`
+ * (the natural typo) does not throw on its own — it parses as a non-special
+ * `localhost:` scheme — but it cannot resolve the relative
+ * `/api/models/providers/<route>` path, so letting it through would make
+ * `fetchRemoteCatalog`'s `new URL(...)` throw synchronously outside its try
+ * block, aborting the whole sync round and bypassing the per-route
+ * "keeping last-good" degradation. Such values are therefore treated exactly
+ * like "not configured" and fall through to the next precedence tier.
+ */
+function isUsableHttpBaseUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+/**
  * Resolve the effective catalog base URL. Precedence: env
  * (REMOTE_CATALOG_BASE_URL_ENV) > the caller-supplied config value >
  * REMOTE_CATALOG_BASE_URL. Blank/whitespace values are treated as unset so a
  * stub in `DSH_CATALOG_BASE_URL=""` cannot silently detach production from
- * pi.dev.
+ * pi.dev. Invalid values — unparseable garbage or a scheme-less host:port
+ * like `localhost:3000` — are likewise treated as unset and degrade to the
+ * next tier within this env > config > default order, never synchronously
+ * throwing; values that were previously legal (absolute http/https URLs)
+ * resolve byte-identically as before.
  */
 export function resolveRemoteCatalogBaseUrl(configured?: string): string {
   const rawEnv = process.env[REMOTE_CATALOG_BASE_URL_ENV]
   const fromEnv = typeof rawEnv === 'string' ? rawEnv.trim() : ''
-  if (fromEnv.length > 0) return fromEnv
+  if (fromEnv.length > 0 && isUsableHttpBaseUrl(fromEnv)) return fromEnv
   const trimmed = typeof configured === 'string' ? configured.trim() : ''
-  if (trimmed.length > 0) return trimmed
+  if (trimmed.length > 0 && isUsableHttpBaseUrl(trimmed)) return trimmed
   return REMOTE_CATALOG_BASE_URL
 }
 
