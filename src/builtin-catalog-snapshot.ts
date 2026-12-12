@@ -42,31 +42,32 @@ export const BUILTIN_CATALOG_SNAPSHOT: BuiltinCatalogSnapshotMap = {
     { id: 'MiniMax-M2.7', api: 'anthropic-messages', maxTokens: 131072 },
     { id: 'MiniMax-M2.7-highspeed', api: 'anthropic-messages', maxTokens: 131072 },
     { id: 'MiniMax-M3', api: 'anthropic-messages', maxTokens: 524288 },
-    { id: 'MiniMax-M3.1-Flash', api: 'anthropic-messages', maxTokens: 524288 }
+    { id: 'MiniMax-M3.1-Flash', api: 'anthropic-messages', maxTokens: 524288 },
+    { id: 'MiniMax-M4', api: 'anthropic-messages', maxTokens: 262144 }
   ],
   'opencode-go': [
-    { id: 'beam-free', api: 'openai-completions', maxTokens: 131072 },
+    { id: 'beam-contributor', api: 'openai-completions', maxTokens: 131072 },
     { id: 'claude-haiku-5-5', api: 'anthropic-messages', maxTokens: 128000 },
     { id: 'deepseek-v4-flash', api: 'openai-completions', maxTokens: 384000, deprecated: true },
     { id: 'deepseek-v4-flash-vision-exp', api: 'openai-completions', maxTokens: 384000, deprecated: true },
     { id: 'deepseek-v4-pro', api: 'openai-completions', maxTokens: 384000 },
     { id: 'deepseek-v4.1-flash', api: 'openai-completions', maxTokens: 384000 },
     { id: 'gemini-4-argon', api: 'google-generative-ai', maxTokens: 65536 },
+    { id: 'gemini-decision-1', api: 'typesafe-system-one' },
     { id: 'glm-5.1', api: 'openai-completions', maxTokens: 32768, deprecated: true },
     { id: 'glm-5.3', api: 'openai-completions', maxTokens: 131072 },
     { id: 'glm-5.3-flash', api: 'openai-completions', maxTokens: 131072 },
+    { id: 'glm-5.4', api: 'openai-completions', maxTokens: 131072 },
     { id: 'gpt-5.6-luna', api: 'openai-responses', maxTokens: 128000 },
     { id: 'gpt-6-luna', api: 'openai-responses', maxTokens: 128000 },
+    { id: 'gpt-6-luna-decision', api: 'typesafe-system-one' },
     { id: 'grok-4.6', api: 'openai-responses', maxTokens: 500000, deprecated: true },
     { id: 'grok-4.7', api: 'openai-responses', maxTokens: 500000 },
-    { id: 'hungerg-free', api: 'openai-completions', maxTokens: 65536 },
-    { id: 'hy3', api: 'openai-completions', maxTokens: 128000 },
     { id: 'hy4', api: 'openai-completions', maxTokens: 65536 },
-    { id: 'hy4-flash-free', api: 'openai-completions', maxTokens: 65536 },
-    { id: 'hy4-preview', api: 'openai-completions', maxTokens: 65536 },
+    { id: 'hy4-flash', api: 'openai-completions', maxTokens: 65536 },
     { id: 'iceman-contributor-free', api: 'openai-completions', maxTokens: 131072 },
+    { id: 'jev-1.14', api: 'typesafe-system-one' },
     { id: 'kimi-k2.6', api: 'openai-completions', maxTokens: 65536, deprecated: true },
-    { id: 'kimi-k2.7-code', api: 'openai-completions', maxTokens: 262144 },
     { id: 'kimi-k3', api: 'openai-completions', maxTokens: 1048576 },
     { id: 'kimi-k3.1-pro', api: 'openai-completions', maxTokens: 1048576 },
     { id: 'longcat-2.5', api: 'openai-completions', maxTokens: 262144 },
@@ -74,7 +75,9 @@ export const BUILTIN_CATALOG_SNAPSHOT: BuiltinCatalogSnapshotMap = {
     { id: 'mimo-v2.6-pro', api: 'openai-completions', maxTokens: 131072 },
     { id: 'minimax-m2.7', api: 'openai-completions', maxTokens: 131072, deprecated: true },
     { id: 'minimax-m3', api: 'anthropic-messages', maxTokens: 131072 },
-    { id: 'minimax-m3.1-flash', api: 'openai-completions', maxTokens: 512000 },
+    { id: 'minimax-m3.1-flash', api: 'openai-completions', maxTokens: 524288 },
+    { id: 'minimax-m4', api: 'anthropic-messages', maxTokens: 262144 },
+    { id: 'muse-ember-1.1-free', api: 'openai-responses', maxTokens: 270000 },
     { id: 'muse-spark-1.2-contributor', api: 'openai-responses', maxTokens: 131072 },
     { id: 'muse-spark-1.3-contributor', api: 'openai-responses', maxTokens: 131072 },
     { id: 'omen-alpha', api: 'openai-completions', maxTokens: 128000, deprecated: true },
@@ -84,14 +87,15 @@ export const BUILTIN_CATALOG_SNAPSHOT: BuiltinCatalogSnapshotMap = {
     { id: 'qwen3.8-flash', api: 'anthropic-messages', maxTokens: 131072 },
     { id: 'qwen3.8-max', api: 'anthropic-messages', maxTokens: 131072 },
     { id: 'qwen4-max', api: 'anthropic-messages', maxTokens: 262144 },
-    { id: 'step-5-preview', api: 'openai-completions', maxTokens: 65536 }
+    { id: 'step-5', api: 'openai-completions', maxTokens: 65536 },
+    { id: 'subq-savant-1.4-free', api: 'openai-responses', maxTokens: 4194304 }
   ],
   'xiaomi-token-plan-cn': [
     { id: 'mimo-v2.6-flash', api: 'openai-completions', maxTokens: 131072 },
-    { id: 'mimo-v2.6-pro', api: 'openai-completions', maxTokens: 131072 }
+    { id: 'mimo-v2.6-pro', api: 'openai-completions', maxTokens: 131072 },
+    { id: 'mimo-v2.6-pro-ultraspeed', api: 'openai-completions', maxTokens: 131072 }
   ],
   'zai-coding-cn': [
-    { id: 'glm-4.6v', api: 'openai-completions', maxTokens: 32768 },
     { id: 'glm-4.7', api: 'openai-completions', maxTokens: 131072, deprecated: true },
     { id: 'glm-5-turbo', api: 'openai-completions', maxTokens: 131072, deprecated: true },
     { id: 'glm-5.1', api: 'openai-completions', maxTokens: 131072, deprecated: true },
@@ -99,7 +103,6 @@ export const BUILTIN_CATALOG_SNAPSHOT: BuiltinCatalogSnapshotMap = {
     { id: 'glm-5.2-highspeed', api: 'openai-completions', maxTokens: 131072, deprecated: true },
     { id: 'glm-5.3', api: 'openai-completions', maxTokens: 131072 },
     { id: 'glm-5.3-flash', api: 'openai-completions', maxTokens: 131072 },
-    { id: 'glm-5.3-highspeed', api: 'openai-completions', maxTokens: 131072 },
     { id: 'glm-5.4', api: 'openai-completions', maxTokens: 131072 },
     { id: 'glm-5v-turbo', api: 'openai-completions', maxTokens: 131072, deprecated: true }
   ]

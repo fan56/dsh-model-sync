@@ -14,6 +14,7 @@ import type { CommandDefinition, CommandResult } from '@deepseek-ai/dsh-commands
 import { diffEntries, diffModelIds } from './diff.ts'
 import {
   MODELS_STORE_PATH,
+  REMOTE_CATALOG_BASE_URL,
   fetchRemoteCatalog,
   loadModelsStore,
   type ModelsStoreAccessor,
@@ -125,6 +126,7 @@ export const Config = z.object({
   startupDelaySeconds: z.number().step(1).min(0).default(5).volatile(),
   refreshTimeoutMs: z.number().step(1).min(1000).default(120000).volatile(),
   managedRoutes: z.array(z.string()).default([]).volatile(),
+  catalogBaseUrl: z.string().default(REMOTE_CATALOG_BASE_URL).volatile(),
   keepBuiltinOnly: z.boolean().default(true).volatile(),
   dropUnserviceable: z.boolean().default(true).volatile(),
   providerNativeFetch: z.boolean().default(true).volatile(),
@@ -170,6 +172,10 @@ interface ModelSyncConfigValue {
   startupDelaySeconds: VolatileRef<number>
   refreshTimeoutMs: VolatileRef<number>
   managedRoutes: VolatileRef<readonly string[]>
+  /** Catalog source base URL (pi.dev track). Optional so hand-rolled config
+   *  objects predating the key still typecheck; the read site falls back to
+   *  REMOTE_CATALOG_BASE_URL. Env override: DSH_CATALOG_BASE_URL. */
+  catalogBaseUrl?: VolatileRef<string>
   keepBuiltinOnly: VolatileRef<boolean>
   dropUnserviceable: VolatileRef<boolean>
   syncNotify: VolatileRef<boolean>
@@ -411,7 +417,10 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
         continue
       }
 
-      const result = await fetchRemoteCatalog(route, cfg.refreshTimeoutMs.get(), store, { force })
+      const result = await fetchRemoteCatalog(route, cfg.refreshTimeoutMs.get(), store, {
+        force,
+        baseUrl: readVolatile(cfg.catalogBaseUrl, REMOTE_CATALOG_BASE_URL),
+      })
 
       if (result.error !== undefined && result.entries.length === 0) {
         lines.push(`${route}: fetch failed (${result.error}); keeping last-good`)
