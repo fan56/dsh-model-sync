@@ -23,6 +23,31 @@ import { mkdir, open, readFile, rename, rm, stat, unlink, writeFile } from 'node
 /** Base URL for pi.dev model catalog API. */
 export const REMOTE_CATALOG_BASE_URL = 'https://pi.dev'
 
+/**
+ * Env override for the catalog base URL (`DSH_*` family, like DSH_HOME /
+ * DSH_CLOSURE_DIR). Points the pi.dev catalog fetch at a local stub or a
+ * mirror; when unset the plugin config's `catalogBaseUrl` (itself defaulting
+ * to REMOTE_CATALOG_BASE_URL) and finally REMOTE_CATALOG_BASE_URL apply, so
+ * an unconfigured environment behaves exactly as before.
+ */
+export const REMOTE_CATALOG_BASE_URL_ENV = 'DSH_CATALOG_BASE_URL'
+
+/**
+ * Resolve the effective catalog base URL. Precedence: env
+ * (REMOTE_CATALOG_BASE_URL_ENV) > the caller-supplied config value >
+ * REMOTE_CATALOG_BASE_URL. Blank/whitespace values are treated as unset so a
+ * stub in `DSH_CATALOG_BASE_URL=""` cannot silently detach production from
+ * pi.dev.
+ */
+export function resolveRemoteCatalogBaseUrl(configured?: string): string {
+  const rawEnv = process.env[REMOTE_CATALOG_BASE_URL_ENV]
+  const fromEnv = typeof rawEnv === 'string' ? rawEnv.trim() : ''
+  if (fromEnv.length > 0) return fromEnv
+  const trimmed = typeof configured === 'string' ? configured.trim() : ''
+  if (trimmed.length > 0) return trimmed
+  return REMOTE_CATALOG_BASE_URL
+}
+
 /** Minimum interval between revalidation requests per provider. */
 export const REMOTE_CATALOG_REFRESH_INTERVAL_MS = 4 * 60 * 60 * 1000
 
@@ -768,13 +793,13 @@ export function resetModelsStoreCache(): void {
  * @param route  The provider route id (e.g. 'opencode-go')
  * @param timeout  Abort budget in ms (default 30s)
  * @param store  Optional override for the models-store accessor (testing)
- * @param options  Additional options (storePath, force)
+ * @param options  Additional options (storePath, force, baseUrl)
  */
 export async function fetchRemoteCatalog(
   route: string,
   timeout?: number,
   store?: ModelsStoreAccessor,
-  options?: { storePath?: string; force?: boolean },
+  options?: { storePath?: string; force?: boolean; baseUrl?: string },
 ): Promise<FetchRemoteCatalogResult> {
   const effectiveStore = store ?? loadModelsStore(options?.storePath)
   const stored = await effectiveStore.read(route)
@@ -790,7 +815,10 @@ export async function fetchRemoteCatalog(
     }
   }
 
-  const url = new URL(`/api/models/providers/${encodeURIComponent(route)}`, REMOTE_CATALOG_BASE_URL)
+  const url = new URL(
+    `/api/models/providers/${encodeURIComponent(route)}`,
+    resolveRemoteCatalogBaseUrl(options?.baseUrl),
+  )
   const headers: Record<string, string> = { accept: 'application/json' }
   if (stored?.models?.length && stored.etag) {
     headers['if-none-match'] = stored.etag

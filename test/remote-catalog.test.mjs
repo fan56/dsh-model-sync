@@ -11,12 +11,16 @@ import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  REMOTE_CATALOG_BASE_URL,
+  REMOTE_CATALOG_BASE_URL_ENV,
   parseRemoteCatalog,
   loadModelsStore,
   resetModelsStoreCache,
   fetchRemoteCatalog,
+  resolveRemoteCatalogBaseUrl,
   StoreLockTimeoutError,
 } from '../lib/remote-catalog.js'
+import http from 'node:http'
 
 let failed = 0
 let passed = 0
@@ -1133,6 +1137,200 @@ await checkAsync('restoreRawDocument cleans its restore-tmp staging file when th
     await rm(dir, { recursive: true, force: true })
     resetModelsStoreCache()
   }
+})
+
+// ---------------------------------------------------------------------------
+// Issue#21 — catalog source URL is configurable (issue#21):
+// REMOTE_CATALOG_BASE_URL was hardcoded, so the fetch leg could not be driven
+// offline. These tests stand up a REAL local http stub as the catalog source
+// (no globalThis.fetch mocking) and drive the catalog sync leg end to end:
+// request path, response parse, models-store write-back, ETag conditional.
+// ---------------------------------------------------------------------------
+
+/** Minimal pi.dev-shaped http stub. Returns { url, requests, close } where
+ *  each request is recorded as { path, ifNoneMatch }. */
+function startCatalogStub({ status = 200, body, etag = '"stub-etag"' } = {}) {
+  const requests = []
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (chunk) => { raw += chunk })
+    req.on('end', () => {
+      requests.push({ path: req.url, ifNoneMatch: req.headers['if-none-match'] })
+      if (status === 200) {
+        res.writeHead(200, { 'content-type': 'application/json', etag })
+        res.end(body ?? JSON.stringify([{ id: 'stub-model', name: 'Stub M', api: 'openai-completions' }]))
+      } else {
+        res.writeHead(status)
+        res.end()
+      }
+    })
+  })
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address()
+      resolve({
+        url: `http://127.0.0.1:${port}`,
+        requests,
+        close: () => new Promise((done) => server.close(done)),
+      })
+    })
+  })
+}
+
+/** Set the env override and guarantee restoration even on failure. */
+async function withEnv(value, fn) {
+  const original = process.env[REMOTE_CATALOG_BASE_URL_ENV]
+  if (value === undefined) delete process.env[REMOTE_CATALOG_BASE_URL_ENV]
+  else process.env[REMOTE_CATALOG_BASE_URL_ENV] = value
+  try {
+    return await fn()
+  } finally {
+    if (original === undefined) delete process.env[REMOTE_CATALOG_BASE_URL_ENV]
+    else process.env[REMOTE_CATALOG_BASE_URL_ENV] = original
+  }
+}
+
+// Pure resolution: nothing configured → the hardcoded default, byte-identical
+// to pre-change behavior (the zero-behavior-change acceptance gate).
+check('resolveRemoteCatalogBaseUrl: default is REMOTE_CATALOG_BASE_URL when nothing is configured', () => {
+  delete process.env[REMOTE_CATALOG_BASE_URL_ENV]
+  assert.equal(resolveRemoteCatalogBaseUrl(), REMOTE_CATALOG_BASE_URL)
+  assert.equal(resolveRemoteCatalogBaseUrl(undefined), 'https://pi.dev')
+})
+
+check('resolveRemoteCatalogBaseUrl: config value used when env unset', () => {
+  delete process.env[REMOTE_CATALOG_BASE_URL_ENV]
+  assert.equal(resolveRemoteCatalogBaseUrl('http://127.0.0.1:9'), 'http://127.0.0.1:9')
+})
+
+check('resolveRemoteCatalogBaseUrl: env override wins over the config value', () => {
+  process.env[REMOTE_CATALOG_BASE_URL_ENV] = 'http://127.0.0.1:1'
+  try {
+    assert.equal(resolveRemoteCatalogBaseUrl('http://127.0.0.1:2'), 'http://127.0.0.1:1')
+  } finally {
+    delete process.env[REMOTE_CATALOG_BASE_URL_ENV]
+  }
+})
+
+check('resolveRemoteCatalogBaseUrl: blank/whitespace values are treated as unset', () => {
+  process.env[REMOTE_CATALOG_BASE_URL_ENV] = '   '
+  try {
+    assert.equal(resolveRemoteCatalogBaseUrl('http://127.0.0.1:3'), 'http://127.0.0.1:3', 'blank env falls through to config')
+    delete process.env[REMOTE_CATALOG_BASE_URL_ENV]
+    assert.equal(resolveRemoteCatalogBaseUrl('  '), REMOTE_CATALOG_BASE_URL, 'blank config falls through to the default')
+    assert.equal(resolveRemoteCatalogBaseUrl(undefined), REMOTE_CATALOG_BASE_URL)
+  } finally {
+    delete process.env[REMOTE_CATALOG_BASE_URL_ENV]
+  }
+})
+
+// Real HTTP round trip through the env override: no fetch mock — the stub is
+// the catalog source, proving the URL leg is drivable offline and that the
+// response is really parsed and written back to the models store.
+await checkAsync('catalog leg offline via DSH_CATALOG_BASE_URL: stub request path + parse + store write-back', async () => {
+  const stub = await startCatalogStub()
+  const { dir, storePath } = await createTmpStorePath()
+  try {
+    await withEnv(stub.url, async () => {
+      resetModelsStoreCache()
+      const store = loadModelsStore(storePath)
+      const result = await fetchRemoteCatalog('stub-route', 5000, store)
+      // The stub really received the pi.dev-shaped request path.
+      assert.equal(stub.requests.length, 1, 'exactly one catalog request hit the stub')
+      assert.equal(stub.requests[0].path, '/api/models/providers/stub-route')
+      // First round is unconditional: no if-none-match yet.
+      assert.equal(stub.requests[0].ifNoneMatch, undefined)
+      // Real parse of the stub body: entries + provider stamping.
+      assert.equal(result.fromCache, false)
+      assert.equal(result.entries.length, 1)
+      assert.equal(result.entries[0].id, 'stub-model')
+      assert.equal(result.entries[0].provider, 'stub-route')
+      // Real write-back: the parsed models + the stub's etag landed in the store.
+      const stored = await store.read('stub-route')
+      assert.ok(stored, 'entry persisted')
+      assert.equal(stored.models[0].id, 'stub-model')
+      assert.equal(stored.etag, '"stub-etag"')
+      assert.ok(typeof stored.checkedAt === 'number' && stored.checkedAt > 0)
+
+      // Second round (forced, past the 4h throttle via force): the cached
+      // etag comes back as if-none-match — the conditional-request leg works
+      // against the stub too.
+      const before = await store.read('stub-route')
+      const second = await fetchRemoteCatalog('stub-route', 5000, store, { force: true })
+      assert.equal(second.fromCache, false)
+      assert.equal(stub.requests.length, 2)
+      assert.equal(stub.requests[1].ifNoneMatch, '"stub-etag"', 'cached etag sent as if-none-match')
+      assert.ok((await store.read('stub-route')).checkedAt >= before.checkedAt)
+    })
+  } finally {
+    await stub.close()
+    await rm(dir, { recursive: true, force: true })
+    resetModelsStoreCache()
+  }
+})
+
+// Same leg through the config path (options.baseUrl) — the wiring the plugin's
+// catalogBaseUrl config entry feeds — with NO env var set.
+await checkAsync('catalog leg offline via options.baseUrl (config path): parse + write-back', async () => {
+  const stub = await startCatalogStub({
+    body: JSON.stringify({ models: [{ id: 'cfg-model', name: 'Cfg M', api: 'openai-completions' }] }),
+    etag: '"cfg-etag"',
+  })
+  const { dir, storePath } = await createTmpStorePath()
+  try {
+    await withEnv(undefined, async () => {
+      resetModelsStoreCache()
+      const store = loadModelsStore(storePath)
+      const result = await fetchRemoteCatalog('cfg-route', 5000, store, { baseUrl: stub.url })
+      assert.equal(stub.requests.length, 1)
+      assert.equal(stub.requests[0].path, '/api/models/providers/cfg-route')
+      // { models: [...] } wrapper shape is parsed too (pi.dev parity).
+      assert.equal(result.entries.length, 1)
+      assert.equal(result.entries[0].id, 'cfg-model')
+      const stored = await store.read('cfg-route')
+      assert.equal(stored.models[0].id, 'cfg-model')
+      assert.equal(stored.etag, '"cfg-etag"')
+    })
+  } finally {
+    await stub.close()
+    await rm(dir, { recursive: true, force: true })
+    resetModelsStoreCache()
+  }
+})
+
+// Precedence at the network level: with both env and options.baseUrl set, the
+// request lands on the env-pointed stub, not the config-pointed one.
+await checkAsync('catalog leg precedence: env override beats options.baseUrl on the wire', async () => {
+  const envStub = await startCatalogStub({ body: JSON.stringify([{ id: 'env-model', name: 'Env M', api: 'openai-completions' }]) })
+  const cfgStub = await startCatalogStub({ body: JSON.stringify([{ id: 'cfg-model', name: 'Cfg M', api: 'openai-completions' }]) })
+  const { dir, storePath } = await createTmpStorePath()
+  try {
+    await withEnv(envStub.url, async () => {
+      resetModelsStoreCache()
+      const store = loadModelsStore(storePath)
+      const result = await fetchRemoteCatalog('route', 5000, store, { baseUrl: cfgStub.url })
+      assert.equal(envStub.requests.length, 1, 'env-pointed stub served the request')
+      assert.equal(cfgStub.requests.length, 0, 'config-pointed stub was not contacted')
+      assert.equal(result.entries[0].id, 'env-model')
+    })
+  } finally {
+    await envStub.close()
+    await cfgStub.close()
+    await rm(dir, { recursive: true, force: true })
+    resetModelsStoreCache()
+  }
+})
+
+// Default path unchanged: with nothing configured the request goes to the
+// production default. Proven without touching the network — the resolved URL
+// object's origin is checked (a live hit on pi.dev would defeat "offline").
+await checkAsync('default path unchanged: unconfigured fetch targets https://pi.dev', async () => {
+  await withEnv(undefined, () => {
+    assert.equal(
+      new URL('/api/models/providers/route', resolveRemoteCatalogBaseUrl()).origin,
+      'https://pi.dev',
+    )
+  })
 })
 
 // ---------------------------------------------------------------------------
