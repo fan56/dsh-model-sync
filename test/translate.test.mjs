@@ -117,10 +117,14 @@ check('S2 gate: entries without thinkingFormat do NOT get reasoningEfforts', () 
     defaultOpts,
   )
 
-  // hy3 has no thinkingFormat
-  const hy3 = result.entries.find(e => e.id === 'hy3')
-  assert.ok(hy3, 'hy3 should be in result')
-  assert.equal(hy3.reasoningEfforts, undefined, 'hy3 (no thinkingFormat) should NOT have reasoningEfforts')
+  // glm-5.3 has no thinkingFormat (fixture). hy3 was the original probe id
+  // but left the official catalog in the 2026-12 refresh — as a base-less id
+  // on a mixed-protocol route it is now dropped before the gate, so the
+  // assertion moved to glm-5.3 (still base-matching, openai-completions,
+  // thinkingFormat absent).
+  const glm53 = result.entries.find(e => e.id === 'glm-5.3')
+  assert.ok(glm53, 'glm-5.3 should be in result')
+  assert.equal(glm53.reasoningEfforts, undefined, 'glm-5.3 (no thinkingFormat) should NOT have reasoningEfforts')
 })
 
 // ---------------------------------------------------------------------------
@@ -668,10 +672,12 @@ check('forceMax: thinkingFormat empty → no reasoningEfforts even with force=tr
     { ...defaultOpts, forceMaxReasoningEffort: true },
   )
 
-  // hy3 has no thinkingFormat — force should not help
-  const hy3 = result.entries.find(e => e.id === 'hy3')
-  assert.ok(hy3, 'hy3 should be in result')
-  assert.equal(hy3.reasoningEfforts, undefined, 'hy3 (no thinkingFormat) should NOT have reasoningEfforts even with force=true')
+  // glm-5.3 has no thinkingFormat — force should not help (probe id moved
+  // from hy3, which left the official catalog in the 2026-12 refresh and is
+  // now dropped as base-less on this mixed-protocol route)
+  const glm53 = result.entries.find(e => e.id === 'glm-5.3')
+  assert.ok(glm53, 'glm-5.3 should be in result')
+  assert.equal(glm53.reasoningEfforts, undefined, 'glm-5.3 (no thinkingFormat) should NOT have reasoningEfforts even with force=true')
 })
 
 check('forceMax: openai-completions → compat.supportsReasoningEffort=true when force=true', () => {
@@ -707,12 +713,14 @@ check('forceMax: openai-completions + thinkingFormat empty → no compat.SRE eve
     { ...defaultOpts, forceMaxReasoningEffort: true },
   )
 
-  // hy3 is openai-completions but has NO thinkingFormat → force should NOT write compat.supportsReasoningEffort
-  const hy3 = result.entries.find(e => e.id === 'hy3')
-  assert.ok(hy3, 'hy3 should be in result')
+  // glm-5.3 is openai-completions but has NO thinkingFormat → force should NOT
+  // write compat.supportsReasoningEffort (probe id moved from hy3, which left
+  // the official catalog in the 2026-12 refresh)
+  const glm53 = result.entries.find(e => e.id === 'glm-5.3')
+  assert.ok(glm53, 'glm-5.3 should be in result')
   // compat should either be absent or not contain supportsReasoningEffort
-  const sre = hy3.compat?.supportsReasoningEffort
-  assert.equal(sre, undefined, 'hy3 (openai-completions, no thinkingFormat) should NOT get compat.supportsReasoningEffort even with force=true')
+  const sre = glm53.compat?.supportsReasoningEffort
+  assert.equal(sre, undefined, 'glm-5.3 (openai-completions, no thinkingFormat) should NOT get compat.supportsReasoningEffort even with force=true')
 })
 
 check('forceMax: non-openai-completions → no compat written even with force=true', () => {
