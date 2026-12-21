@@ -1,6 +1,16 @@
-<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg">
-  <path d="M4 8h13.5"/>
-  <path d="M14.5 5.5 17.5 8l-3 2.5"/>
-  <path d="M20 16H6.5"/>
-  <path d="M9.5 13.5 6.5 16l3 2.5"/>
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="model-sync-top" x1="7" y1="12.5" x2="29" y2="12.5" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#69C4FF" />
+      <stop offset="1" stop-color="#3E6CE8" />
+    </linearGradient>
+    <linearGradient id="model-sync-bottom" x1="29" y1="23.5" x2="7" y2="23.5" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#52E3B6" />
+      <stop offset="1" stop-color="#179E7A" />
+    </linearGradient>
+  </defs>
+  <path d="M7.5 12.5H26.5" stroke="url(#model-sync-top)" stroke-width="3" stroke-linecap="round" />
+  <path d="M22.5 8L27.5 12.5L22.5 17" stroke="#4F8BF5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M28.5 23.5H9.5" stroke="url(#model-sync-bottom)" stroke-width="3" stroke-linecap="round" />
+  <path d="M13.5 19L8.5 23.5L13.5 28" stroke="#28BA8E" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
 </svg>
