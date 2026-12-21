@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "dsh-model-sync",
-    "description": "Synchronizes pi.dev Builtin Providers and detaches supported Official Sync vendors (OpenCode Go, Z.AI) into independent per-protocol Managed Custom Providers."
+    "description": "Keep dsh model catalogs in sync with pi.dev and vendor APIs — zero patches.",
+    "detail": "detail/DETAIL.md"
   }
 }
