@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "dsh-model-sync",
-    "description": "保持 pi.dev 内置目录同步，并将支持的官方模型 API Provider（OpenCode Go、Z.AI）迁移为按协议拆分的独立 Managed Custom Provider。"
+    "description": "让 dsh 模型目录自动跟随 pi.dev 与厂商官方 API，零补丁写入。",
+    "detail": "detail/DETAIL.zh-CN.md"
   }
 }

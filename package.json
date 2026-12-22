@@ -1,7 +1,7 @@
 {
   "name": "@aiwayds/dsh-model-sync",
   "version": "0.17.2",
-  "description": "dsh plugin: sync pi.dev Builtin Providers and detach supported Official Sync vendors (OpenCode Go, Z.AI) into per-protocol Managed Custom Providers",
+  "description": "Keep dsh model catalogs in sync with pi.dev and vendor APIs — zero patches.",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -28,7 +28,10 @@
     "cordis.patch.yml",
     "src",
     "icon.svg",
-    "locale/*.json"
+    "locale/*.json",
+    "README.md",
+    "README.zh-CN.md",
+    "detail"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
