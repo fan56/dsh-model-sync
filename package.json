@@ -1,6 +1,6 @@
 {
   "name": "@aiwayds/dsh-model-sync",
-  "version": "0.17.2",
+  "version": "0.17.5",
   "description": "Keep dsh model catalogs in sync with pi.dev and vendor APIs — zero patches.",
   "type": "module",
   "main": "lib/index.js",
@@ -37,7 +37,7 @@
     "build": "tsc -p tsconfig.json",
     "check": "tsc --noEmit -p tsconfig.json",
     "pretest": "tsc -p tsconfig.json",
-    "test": "node --test test/live-catalog.test.mjs test/diff.test.mjs test/translate.test.mjs test/writer.test.mjs test/writer-overrides.test.mjs test/remote-catalog.test.mjs test/provider-native.test.mjs test/serviceability.test.mjs test/command.test.mjs test/real-cordis.test.mjs test/route-credential.test.mjs test/legacy-import.test.mjs test/packaged-upgrade.test.mjs test/opencode-go-source.test.mjs test/opencode-go-lock-hardening.test.mjs test/official-adapter.test.mjs test/official-sync.test.mjs test/official-migrate.test.mjs test/official-scheduler.test.mjs test/zai-adapter.test.mjs",
+    "test": "node --test test/live-catalog.test.mjs test/diff.test.mjs test/translate.test.mjs test/writer.test.mjs test/writer-overrides.test.mjs test/remote-catalog.test.mjs test/provider-native.test.mjs test/serviceability.test.mjs test/command.test.mjs test/real-cordis.test.mjs test/route-credential.test.mjs test/legacy-import.test.mjs test/packaged-upgrade.test.mjs test/opencode-go-source.test.mjs test/opencode-go-lock-hardening.test.mjs test/official-adapter.test.mjs test/official-sync.test.mjs test/official-migrate.test.mjs test/official-scheduler.test.mjs test/zai-adapter.test.mjs test/ui-surface.test.mjs",
     "smoke": "node scripts/smoke-boot.mjs"
   },
   "dependencies": {},
