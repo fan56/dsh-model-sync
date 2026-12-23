@@ -94,6 +94,14 @@ import {
   type OfficialMigrateDeps,
 } from './official-migrate.ts'
 import type { PatchFileIo } from './opencode-go-patch-file.ts'
+import {
+  formatModelSyncUiFallback,
+  mountUiSurface,
+  type ModelSyncProviderRow,
+  type ModelSyncProviderStatus,
+  type ModelSyncRunStatus,
+  type ModelSyncUiSnapshot,
+} from './ui-surface.ts'
 
 export const name = 'dsh-model-sync'
 
@@ -547,27 +555,167 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
     return lines.join('\n')
   }
 
+  // -----------------------------------------------------------------------
+  // Optional Tier-A declarative UI surface state (ADR-0015)
+  // -----------------------------------------------------------------------
+  const uiProviderState = new Map<string, ModelSyncProviderRow>()
+  let uiLastSyncAt: number | undefined
+  let uiLastSyncStatus: ModelSyncRunStatus = 'idle'
+  let uiLastSyncSummary: string | undefined
+  let uiRefreshInFlight = false
+  let uiSurfaceRef: { readonly active: boolean; refresh(): void; openPanel(): void; dispose(): void } | undefined
+
+  const nowMs = (): number => pathOverrides()?.now?.() ?? Date.now()
+
+  const refreshUi = (): void => {
+    uiSurfaceRef?.refresh()
+  }
+
+  const recordRouteReport = (report: string, ts: number): void => {
+    for (const rawLine of report.split('\n')) {
+      const line = rawLine.trim()
+      const sep = line.indexOf(': ')
+      if (sep <= 0) continue
+      const route = line.slice(0, sep).trim()
+      const detail = line.slice(sep + 2).trim()
+      if (
+        detail.startsWith('DROPPED ')
+        || detail.startsWith('DEGRADED ')
+        || detail.startsWith('added ')
+        || detail.startsWith('removed ')
+        || detail.startsWith('provider-native ')
+      ) {
+        continue
+      }
+      let status: ModelSyncProviderStatus
+      if (detail.startsWith('wrote ')) {
+        status = 'updated'
+      } else if (detail.startsWith('up to date')) {
+        status = 'ok'
+      } else if (detail.startsWith('skipped')) {
+        status = 'skipped'
+      } else if (
+        detail.startsWith('fetch failed')
+        || detail.startsWith('refresh failed')
+        || detail.startsWith('ABORTED')
+        || detail.startsWith('rejected')
+      ) {
+        status = 'error'
+      } else {
+        continue
+      }
+      const countMatch = /\b(?:wrote|now|\()\s*(\d+)\s+models\b/i.exec(detail) ?? /(\d+)\s+models\b/i.exec(detail)
+      const modelCount = countMatch !== null ? Number(countMatch[1]) : undefined
+      uiProviderState.set(`pi.dev:${route}`, {
+        id: route,
+        track: 'pi.dev',
+        status,
+        detail,
+        modelCount,
+        intervalMinutes: readVolatile(config.intervalMinutes, 240),
+        lastUpdatedAt: ts,
+      })
+    }
+  }
+
+  const buildUiSnapshot = (): ModelSyncUiSnapshot => {
+    const rows: ModelSyncProviderRow[] = []
+    for (const adapter of listOfficialAdapters()) {
+      const scheduler = schedulers.get(adapter.id)
+      const adapterCfg = readOfficialAdapterConfig(config, adapter)
+      const existing = uiProviderState.get(`official:${adapter.id}`)
+      const pausedForAuth = scheduler?.isPausedForAuth ?? false
+      const failureStreak = scheduler?.failureStreak ?? 0
+      const status: ModelSyncProviderStatus = pausedForAuth
+        ? 'paused'
+        : existing?.status ?? 'pending'
+      rows.push({
+        id: adapter.id,
+        track: 'official',
+        status,
+        detail: existing?.detail ?? (pausedForAuth ? 'paused for auth' : 'awaiting sync'),
+        modelCount: existing?.modelCount,
+        migrated: existing?.migrated,
+        intervalMinutes: adapterCfg.intervalMinutes,
+        pausedForAuth,
+        failureStreak,
+        lastUpdatedAt: existing?.lastUpdatedAt,
+      })
+    }
+    const managedRoutes = readVolatile(config.managedRoutes, [] as readonly string[])
+    const configuredRoutes = managedRoutes.length > 0 ? managedRoutes : DEFAULT_ROUTES
+    const seenPiDev = new Set<string>()
+    for (const route of configuredRoutes) {
+      seenPiDev.add(route)
+      const existing = uiProviderState.get(`pi.dev:${route}`)
+      rows.push(existing ?? {
+        id: route,
+        track: 'pi.dev',
+        status: 'pending',
+        detail: 'not synced yet',
+        intervalMinutes: readVolatile(config.intervalMinutes, 240),
+      })
+    }
+    for (const [key, row] of uiProviderState.entries()) {
+      if (key.startsWith('pi.dev:') && !seenPiDev.has(row.id)) {
+        rows.push(row)
+      }
+    }
+    return {
+      writeMode: readVolatile(config.writeMode, 'settings'),
+      intervalMinutes: readVolatile(config.intervalMinutes, 240),
+      profileKey,
+      storePath: pathOverrides()?.modelsStorePath ?? MODELS_STORE_PATH,
+      lastSyncAt: uiLastSyncAt,
+      lastSyncStatus: uiLastSyncStatus,
+      lastSyncSummary: uiLastSyncSummary,
+      providers: rows,
+    }
+  }
+
   let overlayDeprecationWarned = false
   const syncNow = async (force: boolean): Promise<string> => {
-    const writeMode = config.writeMode.get()
-    const managedRoutes = config.managedRoutes.get()
-    const routes = managedRoutes.length > 0 ? [...managedRoutes] : DEFAULT_ROUTES
-    await refreshLiveCatalog(routes)
+    uiLastSyncStatus = 'running'
+    refreshUi()
+    try {
+      const writeMode = config.writeMode.get()
+      const managedRoutes = config.managedRoutes.get()
+      const routes = managedRoutes.length > 0 ? [...managedRoutes] : DEFAULT_ROUTES
+      await refreshLiveCatalog(routes)
 
-    if (writeMode === 'settings') {
-      return syncSettings(config, force)
+      let report: string
+      if (writeMode === 'settings') {
+        report = await syncSettings(config, force)
+      } else {
+        if (!overlayDeprecationWarned) {
+          overlayDeprecationWarned = true
+          ctx.logger.warn(
+            "model-sync: writeMode 'overlay' is deprecated — dsh 0.2.1 removed the piAiCatalog seam; switch to 'settings' mode",
+          )
+        }
+        const llm = ctx.get('llm') as LlmSeam | undefined
+        if (llm === undefined || llm.listProviders === undefined || llm.listModels === undefined) {
+          report = 'llm service is not available yet; try again shortly.'
+        } else {
+          report = await syncOverlay(config, llm, force)
+        }
+      }
+      const ts = nowMs()
+      uiLastSyncAt = ts
+      recordRouteReport(report, ts)
+      const routeCount = report.split('\n').filter((line) => line.trim().length > 0).length
+      const hasErr = report.split('\n').some((line) => /: (fetch failed|refresh failed|ABORTED|rejected)\b/.test(line))
+      uiLastSyncStatus = hasErr ? 'error' : 'ok'
+      uiLastSyncSummary = routeCount > 0 ? `${routeCount} line(s) reported` : 'no changes'
+      refreshUi()
+      return report
+    } catch (error) {
+      uiLastSyncAt = nowMs()
+      uiLastSyncStatus = 'error'
+      uiLastSyncSummary = error instanceof Error ? error.message : String(error)
+      refreshUi()
+      throw error
     }
-    if (!overlayDeprecationWarned) {
-      overlayDeprecationWarned = true
-      ctx.logger.warn(
-        "model-sync: writeMode 'overlay' is deprecated — dsh 0.2.1 removed the piAiCatalog seam; switch to 'settings' mode",
-      )
-    }
-    const llm = ctx.get('llm') as LlmSeam | undefined
-    if (llm === undefined || llm.listProviders === undefined || llm.listModels === undefined) {
-      return 'llm service is not available yet; try again shortly.'
-    }
-    return syncOverlay(config, llm, force)
   }
 
   // -----------------------------------------------------------------------
@@ -616,9 +764,11 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
       now: overrides?.now,
       onCurrentProfileMigrated: async () => {
         await schedulers.get(adapter.id)?.rearm()
+        refreshUi()
       },
       onCurrentProfileRolledBack: async () => {
         await schedulers.get(adapter.id)?.rearm()
+        refreshUi()
       },
     }
   }
@@ -646,6 +796,20 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
         loadPiAiModelHints: ctx.get(OFFICIAL_MODEL_HINTS_SERVICE) as ((dataFiles: readonly string[]) => ModelHintsByProtocol) | undefined,
       }),
       onReport: (trigger, result) => {
+        const firstLine = result.text.split('\n').map((l) => l.trim()).find((l) => l.length > 0) ?? result.reason
+        const status: ModelSyncProviderStatus = !result.ok
+          ? (result.failureKind === 'auth' ? 'paused' : 'error')
+          : (result.changed ? 'updated' : 'ok')
+        uiProviderState.set(`official:${adapter.id}`, {
+          id: adapter.id,
+          track: 'official',
+          status,
+          detail: firstLine,
+          migrated: result.reason !== 'not-migrated',
+          intervalMinutes: readOfficialAdapterConfig(config, adapter).intervalMinutes,
+          lastUpdatedAt: nowMs(),
+        })
+        refreshUi()
         if (trigger === 'manual') return
         if (!result.ok) {
           ctx.logger.warn('model-sync: %s (%s) %s', adapter.id, trigger, result.text)
@@ -711,7 +875,25 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
     for (const scheduler of schedulers.values()) {
       void scheduler.rearm()
     }
+    refreshUi()
   }), 'dsh-model-sync: settings/document-updated')
+
+  // Mount optional Tier-A declarative UI surface (no-op when absent).
+  const uiSurface = mountUiSurface({
+    ctx,
+    getSnapshot: buildUiSnapshot,
+    onRefresh: async () => {
+      if (uiRefreshInFlight) return
+      uiRefreshInFlight = true
+      try {
+        await syncNow(true)
+      } finally {
+        uiRefreshInFlight = false
+      }
+    },
+  })
+  uiSurfaceRef = uiSurface
+  ctx.effect(() => () => uiSurface.dispose(), 'dsh-model-sync: ui-surface')
 
   // -----------------------------------------------------------------------
   // Public service & slash command registration
@@ -756,7 +938,7 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
         name: 'model-sync',
         description: 'Sync pi.dev Builtin Providers (bare), or sync/migrate/rollback/status official custom providers (e.g. /model-sync go, /model-sync migrate zai-cn)',
         input: {
-          hint: 'go | zai-cn | zai | migrate [provider] [--all-profiles] [--confirm] | rollback <provider> | status [provider]',
+          hint: 'go | zai-cn | zai | migrate [provider] [--all-profiles] [--confirm] | rollback <provider> | status [provider] | ui',
         },
         handler: async (invocation) => {
           const tokens = invocation.rawInput.trim().split(/\s+/).filter((t) => t.length > 0)
@@ -868,6 +1050,14 @@ export async function apply(ctx: Context, config: ModelSyncConfigValue): Promise
               const message = error instanceof Error ? error.message : String(error)
               return { kind: 'error', text: `rollback ${targetName} failed: ${message}` } satisfies CommandResult
             }
+          }
+
+          if (lowerSub === 'ui') {
+            if (uiSurface.active) {
+              uiSurface.openPanel()
+              return { kind: 'success', text: 'Opened Model Sync panel.' } satisfies CommandResult
+            }
+            return { kind: 'success', text: formatModelSyncUiFallback(buildUiSnapshot()) } satisfies CommandResult
           }
 
           if (lowerSub === 'status') {
