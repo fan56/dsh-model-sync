@@ -77,6 +77,7 @@ export const BUILTIN_CATALOG_SNAPSHOT: BuiltinCatalogSnapshotMap = {
     { id: 'kimi-k3', api: 'openai-completions', maxTokens: 1048576 },
     { id: 'kimi-k3.1-pro', api: 'openai-completions', maxTokens: 1048576 },
     { id: 'kimi-k3.1-pro-fast', api: 'openai-completions', maxTokens: 1048576 },
+    { id: 'kimi-k3.2-flash', api: 'openai-completions', maxTokens: 1048576 },
     { id: 'longcat-2.5', api: 'openai-completions', maxTokens: 262144 },
     { id: 'mimo-v2.6-flash', api: 'openai-completions', maxTokens: 131072 },
     { id: 'mimo-v2.6-pro', api: 'openai-completions', maxTokens: 131072 },
@@ -93,7 +94,8 @@ export const BUILTIN_CATALOG_SNAPSHOT: BuiltinCatalogSnapshotMap = {
     { id: 'qwen3.8-max', api: 'anthropic-messages', maxTokens: 131072 },
     { id: 'qwen4-max', api: 'anthropic-messages', maxTokens: 262144 },
     { id: 'step-5', api: 'openai-completions', maxTokens: 65536 },
-    { id: 'subq-savant-1.4-free', api: 'openai-responses', maxTokens: 4194304 }
+    { id: 'subq-savant-1.4', api: 'openai-responses', maxTokens: 4194304 },
+    { id: 'subq-savant-1.5', api: 'openai-responses', maxTokens: 4194304 }
   ],
   'xiaomi-token-plan-cn': [
     { id: 'mimo-v2.6-flash', api: 'openai-completions', maxTokens: 131072 },
